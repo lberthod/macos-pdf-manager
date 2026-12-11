@@ -227,7 +227,11 @@ Points d'implémentation notables :
 - **Chaque limitation est documentée là où elle vit** : en tête de module (`//!`).
 - **Le corpus de test** ([pdf-core/tests/fixtures/](../pdf-core/tests/fixtures/)) est généré par script (reportlab + pikepdf + fonttools, recette dans son README) — ne modifiez pas les `.pdf` à la main, les tests d'intégration en dépendent octet par octet (`include_bytes!`).
 - **Tests de rendu par comparaison pixel** : `pdf-render/tests/golden.rs` compare chaque fixture visuel à une image de référence (`pdf-render/tests/golden/*.png`) sous seuil de tolérance ; `pdf-render-gpu/tests/cross_backend.rs` compare le rendu CPU et GPU entre eux. Si un changement de rendu est intentionnel, régénérer les références avec `UPDATE_GOLDEN=1 cargo test -p pdf-render --test golden` puis relire le diff d'image dans la PR avant de merger — ne jamais régénérer sans avoir vérifié visuellement que le nouveau rendu est correct.
-- **CI** : `cargo fmt --check`, `clippy -D warnings`, `cargo test` sur `macos-latest` ([.github/workflows/ci.yml](../.github/workflows/ci.yml)). Le test de substitution système suppose macOS.
+- **CI** ([.github/workflows/ci.yml](../.github/workflows/ci.yml)), toutes les commandes en `--locked` :
+  - `macos-latest` : `cargo fmt --check`, `clippy -D warnings`, `cargo test` sur tout le workspace ;
+  - `ubuntu-latest` : clippy et tests des crates sans UI (`pdf-core`, `pdf-text`, `pdf-render`, `pdf-edit`, `pdf-cli`), compilation de `pdf-ui`/`pdf-app`/`pdf-render-gpu` et du harnais `fuzz/`. Les tests golden de `pdf-render` n'y tournent pas : leurs références dépendent des polices système macOS (`/System/Library/Fonts`), comme le test de substitution de `pdf-core::font`, réservé à macOS ;
+  - `cargo deny check` et `cargo audit`, bloquants, avec des exceptions justifiées dans [deny.toml](../deny.toml) et reprises dans `.cargo/audit.toml` ;
+  - chaque semaine : fuzzing (`parse_document`, `render_document`, `extract_text`), corpus amorcé depuis les fixtures et conservé d'un run à l'autre, entrées fautives archivées. Voir [fuzz/README.md](../fuzz/README.md).
 - **Convention d'erreur** : jamais de panique sur un fichier malformé ; on dégrade (objet ignoré, reconstruction, placeholder signalé) ou on retourne un `PdfError` précis avec l'offset.
 
 ## 16. Carte des fichiers

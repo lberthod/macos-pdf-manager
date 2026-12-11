@@ -32,3 +32,11 @@ opt-level = 0
 [profile.release]
 opt-level = 3
 lto = true
+# AUDIT_2026-10-26.md #45 : une seule unité de génération de code laisse LTO
+# optimiser sur tout le binaire (build plus lent, binaire plus petit et plus
+# rapide) ; `strip = "debuginfo"` retire les infos de débogage mais garde la
+# table des symboles, donc les backtraces de panic restent lisibles.
+# Pas de `panic = "abort"` : le worker de rendu de pdf-ui repose sur
+# `catch_unwind` pour survivre à un PDF qui fait paniquer le moteur.
+codegen-units = 1
+strip = "debuginfo"

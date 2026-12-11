@@ -106,11 +106,16 @@ hdiutil verify PapyrusPDF.dmg                 # intégrité du disque image
 
 ## Développement
 
+Toolchain : Rust 1.98 (épinglée dans `rust-toolchain.toml`, et `rust-version` minimale déclarée par chaque crate).
+
 ```bash
 cargo build --workspace
 cargo test --workspace
-cargo clippy --workspace --all-targets
-cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+
+# Dépendances : avis de sécurité, licences, sources (bloquant en CI, exceptions justifiées dans deny.toml)
+cargo deny check
 
 # Lancer le viewer directement (sans passer par le .dmg)
 cargo run -p pdf-ui -- chemin/vers/fichier.pdf
@@ -121,12 +126,14 @@ cargo run --bin pdf-cli -- dump chemin/vers/fichier.pdf
 
 Fixtures de test dans [pdf-core/tests/fixtures/](./pdf-core/tests/fixtures/) (voir leur [README](./pdf-core/tests/fixtures/README.md)) : 30 PDF réels et structurellement variés (rotation, chiffrement RC4/AES-256/mot de passe réel, signature numérique, CJK avec polices composites, formulaires, corruptions diverses, JPEG RGB/CMYK, PDF/A-like...).
 
-Deux suites comparent le rendu à une image de référence sous seuil de tolérance :
+Deux suites comparent le rendu à une image de référence sous seuil de tolérance (macOS uniquement : les références utilisent les polices système de macOS pour les polices standard non intégrées) :
 
 ```bash
 cargo test -p pdf-render --test golden          # CPU vs image de référence
 cargo test -p pdf-render-gpu --test cross_backend  # CPU vs GPU
 ```
+
+Le fuzzing (`cargo-fuzz`, toolchain nightly) est décrit dans [fuzz/README.md](./fuzz/README.md).
 
 ## Choix techniques clés
 

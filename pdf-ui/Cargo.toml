@@ -3,6 +3,8 @@ name = "pdf-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
 
 [[bin]]
 name = "PapyrusPDF"
@@ -27,12 +29,11 @@ objc2 = "0.6.4"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSWindow", "NSRunningApplication", "NSEvent", "NSAppearance"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSString"] }
 
-# Sprint 11-12 (sprint.md) : métadonnées de bundle macOS pour `cargo bundle`
+# Sprint 11-12 : métadonnées de bundle macOS pour `cargo bundle`
 # (crate `cargo-bundle`). Produit un `.app` (`cargo bundle --release -p
-# pdf-ui --format osx`), packagé ensuite en `.dmg` via `hdiutil` (voir
-# STATUS.md pour la commande complète et ses limites : pas de signature/
-# notarisation réelles sans un compte Apple Developer, non disponible dans
-# cet environnement de développement).
+# pdf-ui --format osx`), packagé ensuite en `.dmg` : voir la section
+# « Distribution & notarisation » du README.md pour la procédure complète
+# (signature Developer ID, notarisation, agrafage).
 [package.metadata.bundle]
 name = "PapyrusPDF"
 identifier = "com.lberthod.papyruspdf"
@@ -40,7 +41,7 @@ short_description = "Visionneuse et éditeur PDF natif macOS (moteur maison)"
 category = "public.app-category.productivity"
 copyright = "Copyright 2026 Loïc Berthod"
 icon = ["pdf-ui/icons/icon.icns"]
-# Sprint 22 (#1, audit50quest.md) : déclare la capacité à ouvrir des PDF
+# Sprint 22 : déclare la capacité à ouvrir des PDF
 # (`CFBundleDocumentTypes`, "Alternate" pour apparaître dans "Ouvrir avec…"
 # sans devenir le gestionnaire par défaut sans consentement explicite de
 # l'utilisateur) — `cargo-bundle` n'a pas de champ dédié pour ça, mais fusionne

@@ -316,15 +316,30 @@ impl Document {
             out.push(b'\n');
         }
 
-        let mut offsets: Vec<(u32, usize)> = Vec::with_capacity(objects.len());
+        // AUDIT_2026-10-26.md #39 : la génération de chaque objet réécrit
+        // (`r.gen`) est gardée jusqu'à son entrée xref. Elle était écrite
+        // dans l'en-tête `N G obj` mais toujours à 0 dans la xref : les
+        // références `N G R` ne correspondaient plus à l'entrée, et un lecteur
+        // strict (pdf.js : « Inconsistent generation in XRef ») rejetait
+        // l'objet.
+        let mut offsets: Vec<XrefRow> = Vec::with_capacity(objects.len());
         for (r, obj) in objects {
-            offsets.push((r.num, out.len()));
+            offsets.push(XrefRow {
+                num: r.num,
+                gen: r.gen,
+                offset: out.len(),
+            });
             write_indirect_object(r.num, r.gen, obj, &mut out);
         }
-        offsets.sort_by_key(|(num, _)| *num);
+        offsets.sort_by_key(|row| row.num);
 
         let max_existing = self.xref.entries.keys().copied().max().unwrap_or(0);
-        let max_new = offsets.last().map(|(num, _)| *num).unwrap_or(0);
+        let max_new = offsets.last().map(|row| row.num).unwrap_or(0);
+        // `/Size` (et le numéro du flux xref) = plus grand numéro + 1 : un
+        // document qui utilise déjà `u32::MAX` n'en a plus (#36).
+        let after_max = max_existing.max(max_new).checked_add(1).ok_or_else(|| {
+            PdfError::InvalidXref("no object number left above the existing ones".into())
+        })?;
 
         match self.xref_kind {
             XrefKind::Classic => {
@@ -332,17 +347,17 @@ impl Document {
                 out.extend_from_slice(b"xref\n");
                 for (start_num, group) in xref_row_groups(&offsets) {
                     out.extend_from_slice(format!("{start_num} {}\n", group.len()).as_bytes());
-                    for &(_, offset) in group {
+                    for &XrefRow { gen, offset, .. } in group {
                         // Format ISO 32000-1 §7.5.4 : 10 chiffres, espace, 5
                         // chiffres, espace, 'n', espace, fin de ligne (20
                         // octets) — notre propre parseur ne l'exige pas (il
                         // tokenise plutôt que de lire à largeur fixe) mais
                         // d'autres lecteurs si.
-                        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+                        out.extend_from_slice(format!("{offset:010} {gen:05} n \n").as_bytes());
                     }
                 }
 
-                let size = max_existing.max(max_new) + 1;
+                let size = after_max;
                 let mut trailer_dict = Dictionary::new();
                 trailer_dict.insert("Size", Object::Integer(size as i64));
                 trailer_dict.insert("Root", root_obj);
@@ -361,22 +376,36 @@ impl Document {
                 // #14) — tolérée par notre propre parseur, mais pas garantie
                 // par la spec, et refusée/« réparée » par des lecteurs
                 // stricts.
-                let xref_obj_num = max_existing.max(max_new) + 1;
-                let size = xref_obj_num + 1;
+                let xref_obj_num = after_max;
+                let size = xref_obj_num.checked_add(1).ok_or_else(|| {
+                    PdfError::InvalidXref("no object number left for the xref stream".into())
+                })?;
 
                 let xref_offset = out.len();
                 let mut all_offsets = offsets;
-                all_offsets.push((xref_obj_num, xref_offset));
+                // Le flux xref lui-même est un nouvel objet, génération 0.
+                all_offsets.push(XrefRow {
+                    num: xref_obj_num,
+                    gen: 0,
+                    offset: xref_offset,
+                });
 
                 let mut index = Vec::new();
                 let mut raw = Vec::new();
                 for (start_num, group) in xref_row_groups(&all_offsets) {
                     index.push(Object::Integer(start_num as i64));
                     index.push(Object::Integer(group.len() as i64));
-                    for &(_, offset) in group {
+                    for &XrefRow { gen, offset, .. } in group {
+                        // `/W [1 4 2]` : l'offset tient sur 4 octets. Au-delà
+                        // de 4 Gio, `as u32` l'aurait tronqué en silence.
+                        let offset = u32::try_from(offset).map_err(|_| {
+                            PdfError::InvalidXref(
+                                "file too large for a 4-byte xref stream offset".into(),
+                            )
+                        })?;
                         raw.push(1u8); // type 1 : objet non compressé, offset direct.
-                        raw.extend_from_slice(&(offset as u32).to_be_bytes());
-                        raw.extend_from_slice(&0u16.to_be_bytes()); // génération 0.
+                        raw.extend_from_slice(&offset.to_be_bytes());
+                        raw.extend_from_slice(&gen.to_be_bytes());
                     }
                 }
 
@@ -433,18 +462,27 @@ impl Document {
 /// telles qu'attendues par une section xref classique (`N count`) ou l'entrée
 /// `/Index` d'un flux xref — factorisé entre les deux formats
 /// (`save_incremental`).
-fn xref_row_groups(offsets: &[(u32, usize)]) -> Vec<(u32, &[(u32, usize)])> {
+fn xref_row_groups(offsets: &[XrefRow]) -> Vec<(u32, &[XrefRow])> {
     let mut groups = Vec::new();
     let mut i = 0;
     while i < offsets.len() {
         let mut j = i;
-        while j + 1 < offsets.len() && offsets[j + 1].0 == offsets[j].0 + 1 {
+        while j + 1 < offsets.len() && offsets[j].num.checked_add(1) == Some(offsets[j + 1].num) {
             j += 1;
         }
-        groups.push((offsets[i].0, &offsets[i..=j]));
+        groups.push((offsets[i].num, &offsets[i..=j]));
         i = j + 1;
     }
     groups
+}
+
+/// Une entrée « en service » d'une section xref écrite par
+/// `save_incremental` : numéro, génération et offset de l'objet.
+#[derive(Debug, Clone, Copy)]
+struct XrefRow {
+    num: u32,
+    gen: u16,
+    offset: usize,
 }
 
 #[cfg(test)]
@@ -712,6 +750,111 @@ mod tests {
         assert_eq!(marker_ref, new_ref);
         let marker_value = reopened.resolve(marker_ref).unwrap();
         assert_eq!(marker_value.as_int(), Some(999));
+    }
+
+    /// AUDIT_2026-10-26.md #39 : un objet de génération 1 (`4 1 obj`, entrée
+    /// xref `… 00001 n`, référencé par `4 1 R`) réécrit par une sauvegarde
+    /// incrémentale doit garder sa génération dans l'en-tête *et* dans la
+    /// nouvelle ligne xref ; celle-ci affichait toujours `00000`.
+    #[test]
+    fn save_incremental_keeps_the_generation_in_a_classic_xref_row() {
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for body in [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Marker 4 1 R >>\nendobj\n",
+            "4 1 obj\n1\nendobj\n",
+        ] {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(body.as_bytes());
+        }
+        let xref_offset = bytes.len();
+        bytes.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{:010} 00000 n \n{:010} 00000 n \n\
+                 {:010} 00000 n \n{:010} 00001 n \ntrailer\n<< /Size 5 /Root 1 0 R >>\n\
+                 startxref\n{xref_offset}\n%%EOF\n",
+                offsets[0], offsets[1], offsets[2], offsets[3]
+            )
+            .as_bytes(),
+        );
+        let doc = Document::open(bytes.clone()).unwrap();
+
+        let new_bytes = doc
+            .save_incremental(&[(ObjRef::new(4, 1), Object::Integer(7))])
+            .unwrap();
+        let appended = String::from_utf8_lossy(&new_bytes[bytes.len()..]).into_owned();
+        assert!(appended.contains("4 1 obj\n7\nendobj"), "{appended}");
+        let row = appended
+            .lines()
+            .skip_while(|l| *l != "4 1")
+            .nth(1)
+            .unwrap_or_default();
+        assert!(
+            row.ends_with(" 00001 n "),
+            "xref row for 4 1: {row:?} in {appended}"
+        );
+
+        let reopened = Document::open(new_bytes).unwrap();
+        assert_eq!(
+            reopened.resolve(ObjRef::new(4, 1)).unwrap().as_int(),
+            Some(7)
+        );
+    }
+
+    /// `/Size` = plus grand numéro + 1 débordait (panic en debug) si la xref
+    /// déclarait l'objet `u32::MAX` ; la sauvegarde doit échouer proprement.
+    #[test]
+    fn save_incremental_rejects_a_document_already_using_u32_max() {
+        let mut doc = Document::open(minimal_pdf()).unwrap();
+        doc.xref.entries.insert(u32::MAX, XrefEntry::Offset(0));
+        let err = doc
+            .save_incremental(&[(ObjRef::new(3, 0), Object::Integer(1))])
+            .unwrap_err();
+        assert!(matches!(err, PdfError::InvalidXref(_)), "{err:?}");
+    }
+
+    /// AUDIT_2026-10-26.md #39, même chose pour un document à flux xref : le
+    /// champ génération (2 octets, `/W [1 4 2]`) de la ligne de l'objet
+    /// réécrit doit valoir 1 ; celle du flux xref lui-même reste à 0.
+    #[test]
+    fn save_incremental_keeps_the_generation_in_an_xref_stream_row() {
+        let original = include_bytes!("../tests/fixtures/multipage_xref_stream.pdf").to_vec();
+        let doc = Document::open(original).unwrap();
+        let num = *doc.xref.entries.keys().next().unwrap();
+
+        let new_bytes = doc
+            .save_incremental(&[(ObjRef::new(num, 1), Object::Integer(7))])
+            .unwrap();
+        let xref_offset = find_startxref_offset(&new_bytes).unwrap();
+        let (xref_num, _, xref_obj) = Parser::with_pos(&new_bytes, xref_offset)
+            .parse_indirect_object()
+            .unwrap();
+        let Object::Stream(xref_stream) = xref_obj else {
+            panic!("expected an xref stream");
+        };
+        let index: Vec<i64> = xref_stream
+            .dict
+            .get("Index")
+            .and_then(|o| o.as_array())
+            .unwrap()
+            .iter()
+            .map(|o| o.as_int().unwrap())
+            .collect();
+        let mut gens = BTreeMap::new();
+        let (rows, _) = xref_stream.raw_data.as_chunks::<7>();
+        let mut rows = rows.iter();
+        let (pairs, _) = index.as_chunks::<2>();
+        for &[start, count] in pairs {
+            for k in 0..count {
+                let row = rows.next().unwrap();
+                let gen = u16::from_be_bytes([row[5], row[6]]);
+                gens.insert(u32::try_from(start + k).unwrap(), gen);
+            }
+        }
+        assert_eq!(gens.get(&num), Some(&1), "{gens:?}");
+        assert_eq!(gens.get(&xref_num), Some(&0), "{gens:?}");
     }
 
     /// AUDIT_FIXES_2026-09-03.md #14 : une sauvegarde incrémentale sur un

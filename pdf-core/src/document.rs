@@ -280,31 +280,14 @@ impl Document {
     /// AUDIT_2026-10-26.md #36 : un xref non fiable peut déclarer l'objet
     /// `u32::MAX`. `max + 1` paniquait alors en debug et revenait à 0 en
     /// release (l'objet 0 est la tête de la liste des entrées libres, jamais
-    /// un objet réel). Dans ce cas on se rabat sur le plus petit numéro
-    /// `≥ 1` absent de la xref ; si aucun n'existe (table pleine, impossible
-    /// en pratique), on sature à `u32::MAX` plutôt que de paniquer.
-    pub fn next_free_object_num(&self) -> u32 {
-        let entries = &self.xref.entries;
-        let max = entries.keys().next_back().copied().unwrap_or(0);
-        if let Some(next) = max.checked_add(1) {
-            return next;
-        }
-        // Les clés d'un `BTreeMap` sont triées : le premier trou entre deux
-        // clés consécutives (ou avant la première) est le plus petit libre.
-        let mut candidate: u32 = 1;
-        for &num in entries.keys() {
-            if num < candidate {
-                continue;
-            }
-            if num > candidate {
-                return candidate;
-            }
-            match candidate.checked_add(1) {
-                Some(next) => candidate = next,
-                None => break,
-            }
-        }
-        u32::MAX
+    /// un objet réel). Il n'y a alors aucun numéro au-dessus des objets
+    /// existants : `None`. On ne se rabat volontairement pas sur un « trou »
+    /// plus bas : `pdf-edit` alloue des numéros consécutifs à partir de
+    /// celui-ci et suppose qu'ils sont tous nouveaux (annulation par
+    /// `split_off`), ce qu'un trou ne garantit pas.
+    pub fn next_free_object_num(&self) -> Option<u32> {
+        let max = self.xref.entries.keys().next_back().copied().unwrap_or(0);
+        max.checked_add(1)
     }
 
     /// Sauvegarde incrémentale (ISO 32000-1 §7.5.6, Sprint 13-14) : ajoute
@@ -650,26 +633,26 @@ mod tests {
 
     /// AUDIT_2026-10-26.md #36 : un xref déclarant l'objet `u32::MAX` faisait
     /// déborder `max + 1` (panic en debug, retour à l'objet 0 en release).
-    /// On attend le plus petit numéro libre, ici 2 (1 et 3 sont pris).
+    /// Aucun numéro n'existe au-dessus : `None`, même s'il y a des trous.
     #[test]
     fn next_free_object_num_does_not_overflow_on_u32_max() {
         let mut doc = Document::open(minimal_pdf()).unwrap();
         doc.xref.entries.remove(&2);
         doc.xref.entries.insert(u32::MAX, XrefEntry::Offset(0));
-        assert_eq!(doc.next_free_object_num(), 2);
+        assert_eq!(doc.next_free_object_num(), None);
 
-        // Sans trou, le premier numéro après la séquence 1..=3 occupée.
-        doc.xref.entries.insert(2, XrefEntry::Offset(0));
-        assert_eq!(doc.next_free_object_num(), 4);
+        doc.xref.entries.remove(&u32::MAX);
+        doc.xref.entries.insert(u32::MAX - 1, XrefEntry::Offset(0));
+        assert_eq!(doc.next_free_object_num(), Some(u32::MAX));
     }
 
     /// Le cas ordinaire de `next_free_object_num` reste `max + 1`, même s'il
-    /// existe des trous plus bas (on n'y recourt qu'en cas de débordement).
+    /// existe des trous plus bas.
     #[test]
     fn next_free_object_num_is_max_plus_one_without_overflow() {
         let mut doc = Document::open(minimal_pdf()).unwrap();
         doc.xref.entries.remove(&2);
-        assert_eq!(doc.next_free_object_num(), 4);
+        assert_eq!(doc.next_free_object_num(), Some(4));
     }
 
     #[test]
@@ -691,7 +674,7 @@ mod tests {
     fn save_incremental_appends_new_and_updated_objects_readable_after_reopen() {
         let original = minimal_pdf();
         let doc = Document::open(original.clone()).unwrap();
-        let next_num = doc.next_free_object_num();
+        let next_num = doc.next_free_object_num().unwrap();
         assert_eq!(next_num, 4, "objects 1..3 already used by minimal_pdf()");
 
         // Nouvel objet, numéro jamais vu dans le fichier original.
@@ -740,7 +723,7 @@ mod tests {
     fn save_incremental_on_an_xref_stream_document_writes_another_xref_stream() {
         let original = include_bytes!("../tests/fixtures/multipage_xref_stream.pdf").to_vec();
         let doc = Document::open(original.clone()).unwrap();
-        let next_num = doc.next_free_object_num();
+        let next_num = doc.next_free_object_num().unwrap();
 
         let new_bytes = doc
             .save_incremental(&[(ObjRef::new(next_num, 0), Object::Integer(42))])

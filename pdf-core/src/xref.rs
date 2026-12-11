@@ -150,9 +150,10 @@ fn parse_classic_xref_section(data: &[u8], offset: usize) -> Result<(XrefTable, 
                         return Err(PdfError::InvalidXref("malformed xref entry".into()));
                     };
                     if kind == "n" {
-                        table
-                            .entries
-                            .insert((start + i) as u32, XrefEntry::Offset(off as usize));
+                        table.entries.insert(
+                            subsection_object_num(start, i)?,
+                            XrefEntry::Offset(off as usize),
+                        );
                     }
                 }
             }
@@ -261,17 +262,17 @@ fn parse_xref_stream_section(data: &[u8], offset: usize) -> Result<(XrefTable, D
             let field2 = be_bytes_to_u64(&record[w0..w0 + w1]);
             let field3 = be_bytes_to_u64(&record[w0 + w1..w0 + w1 + w2]);
 
-            let obj_num = (start + i) as u32;
             match field_type {
                 0 => {} // objet libre : ignoré.
                 1 => {
-                    table
-                        .entries
-                        .insert(obj_num, XrefEntry::Offset(field2 as usize));
+                    table.entries.insert(
+                        subsection_object_num(start, i)?,
+                        XrefEntry::Offset(field2 as usize),
+                    );
                 }
                 2 => {
                     table.entries.insert(
-                        obj_num,
+                        subsection_object_num(start, i)?,
                         XrefEntry::Compressed {
                             stream_num: field2 as u32,
                             index: field3 as u32,
@@ -284,6 +285,25 @@ fn parse_xref_stream_section(data: &[u8], offset: usize) -> Result<(XrefTable, D
     }
 
     Ok((table, dict))
+}
+
+/// Numéro de la `i`-ième entrée d'une sous-section xref qui commence à
+/// l'objet `start` (classique : `start count` ; flux : paire de `/Index`).
+/// Les deux valeurs viennent du fichier : un `start + i` nu déborde `i64`
+/// (panique en build debug/fuzz) avec un `start` proche de `i64::MAX`, et
+/// le cast `as u32` replie un numéro négatif ou supérieur à `u32::MAX` sur
+/// un autre objet — une xref forgée pourrait ainsi rediriger l'objet 0 ou
+/// le catalogue. Un numéro hors de `0..=u32::MAX` rend la section invalide :
+/// l'appelant passe alors à la section suivante ou à la reconstruction.
+fn subsection_object_num(start: i64, i: i64) -> Result<u32> {
+    start
+        .checked_add(i)
+        .and_then(|num| u32::try_from(num).ok())
+        .ok_or_else(|| {
+            PdfError::InvalidXref(format!(
+                "object number out of range in the xref subsection starting at {start}"
+            ))
+        })
 }
 
 fn be_bytes_to_u64(bytes: &[u8]) -> u64 {
@@ -470,5 +490,62 @@ mod tests {
         let data = body.as_bytes();
         let err = parse_xref_stream_section(data, 0).unwrap_err();
         assert!(matches!(err, PdfError::InvalidXref(_)));
+    }
+
+    fn classic_section(start: i64) -> String {
+        format!(
+            "xref\n{start} 2\n0000000010 00000 n \n0000000020 00000 n \ntrailer\n<< /Size 2 >>\n"
+        )
+    }
+
+    /// Flux xref non compressé (`/ASCIIHexDecode` pour rester lisible) de
+    /// deux entrées « en usage » aux offsets 10 et 20, numérotées depuis
+    /// `start` via `/Index`.
+    fn stream_section(start: i64) -> String {
+        format!(
+            "1 0 obj\n<< /Type /XRef /W [1 1 0] /Size 2 /Index [{start} 2] /Filter /ASCIIHexDecode /Length 9 >>\nstream\n010A0114>\nendstream\nendobj\n"
+        )
+    }
+
+    /// Une sous-section qui finit pile sur `u32::MAX` reste valide.
+    #[test]
+    fn xref_subsection_may_end_on_u32_max() {
+        let start = i64::from(u32::MAX) - 1;
+        for (table, _) in [
+            parse_classic_xref_section(classic_section(start).as_bytes(), 0).unwrap(),
+            parse_xref_stream_section(stream_section(start).as_bytes(), 0).unwrap(),
+        ] {
+            let entries: Vec<_> = table.entries.into_iter().collect();
+            assert_eq!(
+                entries,
+                [
+                    (u32::MAX - 1, XrefEntry::Offset(10)),
+                    (u32::MAX, XrefEntry::Offset(20)),
+                ]
+            );
+        }
+    }
+
+    /// Un `start + i` hors de `0..=u32::MAX` ne doit ni paniquer (débordement
+    /// `i64`), ni être replié par `as u32` sur un autre objet : avec
+    /// `start = u32::MAX`, la 2e entrée devenait l'objet 0 ; avec
+    /// `start = -1`, la 1re devenait l'objet `u32::MAX`.
+    #[test]
+    fn classic_xref_rejects_object_numbers_out_of_range() {
+        for start in [i64::from(u32::MAX), -1, i64::MAX] {
+            let err = parse_classic_xref_section(classic_section(start).as_bytes(), 0)
+                .expect_err(&format!("start {start} must be rejected"));
+            assert!(matches!(err, PdfError::InvalidXref(_)), "{err:?}");
+        }
+    }
+
+    /// Même contrôle pour les paires `/Index` d'un flux xref.
+    #[test]
+    fn xref_stream_rejects_object_numbers_out_of_range() {
+        for start in [i64::from(u32::MAX), -1, i64::MAX] {
+            let err = parse_xref_stream_section(stream_section(start).as_bytes(), 0)
+                .expect_err(&format!("start {start} must be rejected"));
+            assert!(matches!(err, PdfError::InvalidXref(_)), "{err:?}");
+        }
     }
 }

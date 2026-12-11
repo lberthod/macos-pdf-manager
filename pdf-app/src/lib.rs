@@ -991,9 +991,23 @@ impl Session {
     /// Octets du document courant, éditions en attente incluses (voir
     /// `pdf_edit::EditSession::to_bytes`) — sans toucher au fichier sur
     /// disque. Utilisé pour imprimer "tel qu'affiché" (Sprint 21, #48) via
-    /// un fichier temporaire, sans attendre un `save_edits_in_place`.
+    /// un fichier temporaire, sans attendre un `save_edits_in_place`, et par
+    /// le thread de rendu en arrière-plan de `pdf-ui`.
+    ///
+    /// Après un caviardage, renvoie l'export caviardé (`pdf_edit::
+    /// export_redacted`, même règle que `save_edits_in_place`) plutôt que la
+    /// sauvegarde incrémentale : celle-ci ne fait qu'ajouter une révision, et
+    /// la précédente, texte caviardé compris, restait en clair dans le fichier
+    /// temporaire envoyé à Aperçu pour l'impression. `self.doc` est déjà la
+    /// réouverture de ces octets incrémentaux (`refresh_after_edit`). L'export
+    /// garde toutes les pages dans le même ordre : le rendu par indice de page
+    /// du thread d'arrière-plan reste juste.
     pub fn current_bytes(&self) -> Result<Vec<u8>, String> {
-        self.edit.to_bytes()
+        if self.has_redaction {
+            pdf_edit::export_redacted(&self.doc)
+        } else {
+            self.edit.to_bytes()
+        }
     }
 
     /// Octets d'une version optimisée du document courant (Sprint 22, #45) :
@@ -2118,6 +2132,75 @@ mod tests {
             !contains(&after, b"SECRETXMP"),
             "métadonnées reprises après un caviardage"
         );
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Imprimer après un caviardage (`current_bytes`, écrit dans un fichier
+    /// temporaire ouvert par Aperçu) envoyait la sauvegarde incrémentale, dont
+    /// la révision d'origine garde le texte caviardé en clair.
+    #[test]
+    fn current_bytes_after_a_redaction_do_not_contain_the_redacted_text() {
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 6 0 R] /Count 2 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+             /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>"
+                .to_string(),
+            {
+                let data = "BT /F1 24 Tf 72 700 Td (TOPSECRET) Tj ET \
+                            BT /F1 24 Tf 72 100 Td (VISIBLE) Tj ET";
+                format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len())
+            },
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] >>".to_string(),
+        ];
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref_offset = bytes.len();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
+        for off in &offsets {
+            xref.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        xref.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF",
+            offsets.len() + 1
+        ));
+        bytes.extend_from_slice(xref.as_bytes());
+        let path = unique_temp_path("print-redacted.pdf");
+        std::fs::write(&path, &bytes).unwrap();
+        // `pdf_core::writer` réécrit toute chaîne en hexadécimal.
+        let contains_text = |haystack: &[u8], text: &[u8]| {
+            let hex: String = text.iter().map(|b| format!("{b:02X}")).collect();
+            [text, hex.as_bytes(), hex.to_lowercase().as_bytes()]
+                .iter()
+                .any(|needle| haystack.windows(needle.len()).any(|w| w == *needle))
+        };
+        let leaks = |haystack: &[u8]| contains_text(haystack, b"TOPSECRET");
+
+        let mut session = Session::open(&path).unwrap();
+        assert!(leaks(&session.current_bytes().unwrap()));
+        session
+            .redact_on_current_page([60.0, 690.0, 400.0, 730.0])
+            .unwrap();
+        let printed = session.current_bytes().unwrap();
+        assert!(
+            !leaks(&printed),
+            "texte caviardé présent dans les octets imprimés"
+        );
+
+        // Le rendu en arrière-plan de `pdf-ui` relit ces mêmes octets : pages,
+        // ordre et contenu restant doivent être intacts.
+        let doc = Document::open(printed).unwrap();
+        let pages = doc.pages().unwrap();
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0].media_box, [0.0, 0.0, 612.0, 792.0]);
+        assert_eq!(pages[1].media_box, [0.0, 0.0, 300.0, 400.0]);
+        let content = doc.page_content(&pages[0]).unwrap();
+        assert!(contains_text(&content, b"VISIBLE"), "texte hors zone perdu");
         std::fs::remove_file(&path).ok();
     }
 

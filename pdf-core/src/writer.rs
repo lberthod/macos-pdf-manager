@@ -42,7 +42,7 @@ pub fn write_object(obj: &Object, out: &mut Vec<u8>) {
         }
         Object::Dictionary(dict) => write_dictionary(dict, out),
         Object::Stream(stream) => {
-            write_dictionary(&stream.dict, out);
+            write_stream_dictionary(&stream.dict, stream.raw_data.len(), out);
             out.extend_from_slice(b"\nstream\n");
             out.extend_from_slice(&stream.raw_data);
             out.extend_from_slice(b"\nendstream");
@@ -60,6 +60,43 @@ fn write_dictionary(dict: &Dictionary, out: &mut Vec<u8>) {
         write_name(key, out);
         out.push(b' ');
         write_object(value, out);
+    }
+    out.extend_from_slice(b" >>");
+}
+
+/// Dictionnaire d'un flux, avec `/Length` toujours égal au nombre d'octets
+/// réellement écrits entre `stream` et `endstream` — AUDIT_2026-10-26.md
+/// #37 : les flux créés par `pdf-edit` n'avaient pas de `/Length` (clé
+/// obligatoire, ISO 32000-1 §7.3.8.2), et celui d'un flux relu pouvait être
+/// une référence indirecte ou une valeur fausse que rien ne recalculait. La
+/// valeur existante est donc toujours remplacée, à sa place dans l'ordre
+/// trié des clés, sans cloner le dictionnaire.
+fn write_stream_dictionary(dict: &Dictionary, length: usize, out: &mut Vec<u8>) {
+    const LENGTH: &str = "Length";
+    let write_length = |out: &mut Vec<u8>| {
+        out.push(b' ');
+        write_name(LENGTH, out);
+        out.push(b' ');
+        out.extend_from_slice(length.to_string().as_bytes());
+    };
+    out.extend_from_slice(b"<<");
+    let mut length_written = false;
+    for (key, value) in dict.iter() {
+        let key = key.as_str();
+        if !length_written && key >= LENGTH {
+            write_length(out);
+            length_written = true;
+        }
+        if key == LENGTH {
+            continue;
+        }
+        out.push(b' ');
+        write_name(key, out);
+        out.push(b' ');
+        write_object(value, out);
+    }
+    if !length_written {
+        write_length(out);
     }
     out.extend_from_slice(b" >>");
 }
@@ -104,7 +141,26 @@ fn write_hex_string(bytes: &[u8], out: &mut Vec<u8>) {
 /// extrêmes, donc on formate nous-mêmes avec un nombre de décimales fixe
 /// (6, largement suffisant pour des coordonnées de page) puis on retire les
 /// zéros de fin superflus.
+///
+/// AUDIT_2026-10-26.md #38 : un `f64` non fini (`NaN`, `±inf`) était écrit
+/// tel quel (`NaN`, `inf`), ce qui n'est pas un nombre PDF : le lecteur
+/// voit un mot-clé inconnu et l'objet entier (une `/MediaBox`, une matrice)
+/// devient illisible. Il n'existe pas de réel PDF qui représente ces
+/// valeurs, il faut donc en choisir un. On écrit `0` pour les trois :
+/// - pour `NaN`, aucune valeur finie n'est « plus proche » qu'une autre, et
+///   `0` est l'élément neutre des translations et des épaisseurs ;
+/// - pour `±inf`, borner à la plus grande valeur admise (±3.403×10³⁸,
+///   ISO 32000-1 annexe C) produirait une page ou une coordonnée géante
+///   que les lecteurs traitent bien plus mal qu'une valeur nulle, et
+///   laisserait croire à une donnée légitime.
+///
+/// Le choix est fait ici, au dernier moment, pour que *tout* objet sérialisé
+/// reste un PDF syntaxiquement valide ; détecter la valeur aberrante en
+/// amont (et refuser l'opération) reste la responsabilité de l'appelant.
 fn format_real(f: f64) -> String {
+    if !f.is_finite() {
+        return "0".to_string();
+    }
     let mut s = format!("{f:.6}");
     if s.contains('.') {
         while s.ends_with('0') {
@@ -195,6 +251,34 @@ mod tests {
         assert_eq!(to_string(&Object::Real(2.0)), "2");
     }
 
+    /// AUDIT_2026-10-26.md #38 : un réel non fini doit donner un nombre PDF
+    /// valide (`0`, voir la doc de `format_real`), jamais `NaN`/`inf`.
+    #[test]
+    fn writes_non_finite_reals_as_zero() {
+        assert_eq!(to_string(&Object::Real(f64::NAN)), "0");
+        assert_eq!(to_string(&Object::Real(f64::INFINITY)), "0");
+        assert_eq!(to_string(&Object::Real(f64::NEG_INFINITY)), "0");
+        let media_box = Object::Array(vec![
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(f64::NAN),
+            Object::Real(f64::INFINITY),
+        ]);
+        let written = to_string(&media_box);
+        assert_eq!(written, "[0 0 0 0]");
+        // Et ce qui est écrit se relit comme un tableau de nombres.
+        let parsed = crate::parser::Parser::new(written.as_bytes())
+            .parse_object()
+            .unwrap();
+        let items = parsed.as_array().unwrap();
+        assert!(
+            items
+                .iter()
+                .all(|o| matches!(o, Object::Integer(_) | Object::Real(_))),
+            "{items:?}"
+        );
+    }
+
     #[test]
     fn writes_string_as_hex() {
         assert_eq!(to_string(&Object::String(b"Hi".to_vec())), "<4869>");
@@ -236,6 +320,68 @@ mod tests {
             to_string(&stream),
             "<< /Length 5 >>\nstream\nhello\nendstream"
         );
+    }
+
+    /// AUDIT_2026-10-26.md #37 : un flux créé sans `/Length` (cas de tous
+    /// les flux de `pdf-edit`) doit l'avoir à l'écriture, égal à la taille
+    /// réelle des données — y compris quand les données contiennent le mot
+    /// `endstream`, que seul `/Length` permet de lire correctement.
+    #[test]
+    fn writes_length_on_a_stream_created_without_one() {
+        let mut dict = Dictionary::new();
+        dict.insert("Subtype", Object::Name("Image".to_string()));
+        dict.insert("Filter", Object::Name("DCTDecode".to_string()));
+        let data = b"\xFF\xD8 endstream \xFF\xD9".to_vec();
+        let stream = Object::Stream(Stream {
+            dict,
+            raw_data: data.clone(),
+        });
+        let mut out = Vec::new();
+        write_object(&stream, &mut out);
+        let head = String::from_utf8_lossy(&out[..out.len().min(60)]).into_owned();
+        assert!(
+            head.starts_with(&format!(
+                "<< /Filter /DCTDecode /Length {} /Subtype /Image >>",
+                data.len()
+            )),
+            "{head}"
+        );
+
+        // Relu par notre parseur, le flux garde toutes ses données.
+        let mut obj = Vec::new();
+        write_indirect_object(1, 0, &stream, &mut obj);
+        let parsed = crate::parser::Parser::new(&obj)
+            .parse_indirect_object()
+            .unwrap();
+        match parsed.2 {
+            Object::Stream(s) => assert_eq!(s.raw_data, data),
+            other => panic!("expected a stream, got {other:?}"),
+        }
+    }
+
+    /// Un `/Length` existant faux ou indirect est remplacé par la taille
+    /// réelle, une seule fois, et `/Length` placé en dernier si c'est la
+    /// plus grande clé.
+    #[test]
+    fn replaces_a_wrong_or_indirect_length_with_the_real_one() {
+        for length in [Object::Integer(999), Object::Reference(ObjRef::new(9, 0))] {
+            let mut dict = Dictionary::new();
+            dict.insert("Length", length);
+            dict.insert("Filter", Object::Name("FlateDecode".to_string()));
+            let stream = Object::Stream(Stream {
+                dict,
+                raw_data: b"abc".to_vec(),
+            });
+            assert_eq!(
+                to_string(&stream),
+                "<< /Filter /FlateDecode /Length 3 >>\nstream\nabc\nendstream"
+            );
+        }
+        let stream = Object::Stream(Stream {
+            dict: Dictionary::new(),
+            raw_data: Vec::new(),
+        });
+        assert_eq!(to_string(&stream), "<< /Length 0 >>\nstream\n\nendstream");
     }
 
     #[test]

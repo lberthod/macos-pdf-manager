@@ -156,11 +156,13 @@ impl Document {
         };
         let contents = self.get(contents_obj)?;
 
+        // AUDIT_2026-10-26.md #47 : itérer sur l'objet *résolu*. `/Contents`
+        // peut être une référence indirecte vers un tableau de flux (forme
+        // légale, ISO 32000-1 §7.7.3.3) ; `contents_obj.as_array()` valait
+        // alors toujours `None` et la page s'affichait blanche.
         let streams: Vec<Object> = match &contents {
             Object::Stream(_) => vec![contents.clone()],
-            Object::Array(_) => contents_obj
-                .as_array()
-                .unwrap_or(&[])
+            Object::Array(items) => items
                 .iter()
                 .map(|o| self.get(o))
                 .collect::<Result<Vec<_>>>()?,
@@ -291,6 +293,38 @@ mod tests {
         // page réelle atteignable une fois le cycle court-circuité.
         let pages = doc.pages().unwrap();
         assert_eq!(pages.len(), 1);
+    }
+
+    /// AUDIT_2026-10-26.md #47 : `/Contents` est une référence indirecte
+    /// vers un *tableau* de flux. Le contenu des deux flux doit être lu, dans
+    /// l'ordre, pas une page vide ; même résultat qu'avec un tableau direct.
+    #[test]
+    fn page_content_follows_an_indirect_contents_array() {
+        let page_with = |contents: &str| {
+            vec![
+                obj(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+                obj(
+                    2,
+                    "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 612 792] >>",
+                ),
+                obj(
+                    3,
+                    &format!("<< /Type /Page /Parent 2 0 R /Contents {contents} >>"),
+                ),
+                obj(4, "[5 0 R 6 0 R]"),
+                obj(5, "<< /Length 7 >>\nstream\n0 0 m\nQ\nendstream"),
+                obj(6, "<< /Length 7 >>\nstream\n1 1 l\nS\nendstream"),
+            ]
+        };
+
+        let indirect = Document::open(build_pdf(&page_with("4 0 R"))).unwrap();
+        let page = indirect.page(0).unwrap();
+        let content = indirect.page_content(&page).unwrap();
+        assert_eq!(content, b"0 0 m\nQ\n1 1 l\nS\n");
+
+        let direct = Document::open(build_pdf(&page_with("[5 0 R 6 0 R]"))).unwrap();
+        let page = direct.page(0).unwrap();
+        assert_eq!(direct.page_content(&page).unwrap(), content);
     }
 
     /// `/Count` incohérent (annonce 5 pages, `/Kids` n'en a qu'une) ne doit

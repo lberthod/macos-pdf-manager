@@ -202,10 +202,20 @@ impl Document {
         let first = stream.dict.get_int("First")?;
         let decoded = decode_stream(&stream)?;
 
+        // AUDIT_2026-10-26.md #35 : `/First` et les offsets de l'en-tête
+        // viennent d'un flux non fiable. Un `as usize` sur un entier négatif
+        // donnait `usize::MAX` (puis un débordement à l'addition : panic en
+        // debug, objet lu au mauvais offset en release). Tout passe par
+        // `try_from` et une addition vérifiée.
+        let malformed = |what: &str| {
+            PdfError::InvalidObject(0, format!("object stream {stream_num}: invalid {what}"))
+        };
+        let first = usize::try_from(first).map_err(|_| malformed("/First"))?;
+
         let mut header_parser = Parser::new(&decoded);
         let mut rel_offset = None;
         for i in 0..n {
-            let num = header_parser
+            let _num = header_parser
                 .parse_object()?
                 .as_int()
                 .ok_or(PdfError::UnexpectedType("Integer"))?;
@@ -213,14 +223,19 @@ impl Document {
                 .parse_object()?
                 .as_int()
                 .ok_or(PdfError::UnexpectedType("Integer"))?;
-            if i as u32 == index {
-                rel_offset = Some(off as usize);
-                let _ = num; // le numéro d'objet est déjà connu via la xref.
+            // Le numéro d'objet (`_num`) est déjà connu via la xref.
+            if u32::try_from(i).ok() == Some(index) {
+                rel_offset = Some(usize::try_from(off).map_err(|_| malformed("object offset"))?);
+                break;
             }
         }
         let rel_offset = rel_offset.ok_or(PdfError::ObjectNotFound(stream_num, 0))?;
+        let start = first
+            .checked_add(rel_offset)
+            .filter(|&start| start < decoded.len())
+            .ok_or_else(|| malformed("object offset"))?;
 
-        let mut obj_parser = Parser::with_pos(&decoded, first as usize + rel_offset);
+        let mut obj_parser = Parser::with_pos(&decoded, start);
         obj_parser.parse_object()
     }
 
@@ -257,12 +272,39 @@ impl Document {
         info.as_dict().cloned()
     }
 
-    /// Plus petit numéro d'objet libre (Sprint 13-14, `pdf-edit`) : plus
-    /// grand numéro déjà utilisé dans la table xref courante, +1. Ne
+    /// Numéro d'objet libre pour un nouvel objet (Sprint 13-14, `pdf-edit`) :
+    /// plus grand numéro déjà utilisé dans la table xref courante, +1. Ne
     /// consulte pas `/Size` du trailer (qui peut être incohérent sur un PDF
     /// malformé) — la table xref réellement résolue fait foi.
+    ///
+    /// AUDIT_2026-10-26.md #36 : un xref non fiable peut déclarer l'objet
+    /// `u32::MAX`. `max + 1` paniquait alors en debug et revenait à 0 en
+    /// release (l'objet 0 est la tête de la liste des entrées libres, jamais
+    /// un objet réel). Dans ce cas on se rabat sur le plus petit numéro
+    /// `≥ 1` absent de la xref ; si aucun n'existe (table pleine, impossible
+    /// en pratique), on sature à `u32::MAX` plutôt que de paniquer.
     pub fn next_free_object_num(&self) -> u32 {
-        self.xref.entries.keys().copied().max().unwrap_or(0) + 1
+        let entries = &self.xref.entries;
+        let max = entries.keys().next_back().copied().unwrap_or(0);
+        if let Some(next) = max.checked_add(1) {
+            return next;
+        }
+        // Les clés d'un `BTreeMap` sont triées : le premier trou entre deux
+        // clés consécutives (ou avant la première) est le plus petit libre.
+        let mut candidate: u32 = 1;
+        for &num in entries.keys() {
+            if num < candidate {
+                continue;
+            }
+            if num > candidate {
+                return candidate;
+            }
+            match candidate.checked_add(1) {
+                Some(next) => candidate = next,
+                None => break,
+            }
+        }
+        u32::MAX
     }
 
     /// Sauvegarde incrémentale (ISO 32000-1 §7.5.6, Sprint 13-14) : ajoute
@@ -531,6 +573,103 @@ mod tests {
 
         let err = doc.resolve(ObjRef::new(1, 0)).unwrap_err();
         assert!(matches!(err, PdfError::CyclicReference(_)));
+    }
+
+    /// Document dont l'objet 4 est un object stream (non compressé) placé à
+    /// l'offset 0 de `data`, et l'objet 5 l'objet d'indice 0 de ce flux.
+    fn doc_with_object_stream(first: i64, header: &str, body: &str) -> Document {
+        let payload = format!("{header}{body}");
+        let data = format!(
+            "4 0 obj\n<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n{payload}\nendstream\nendobj\n",
+            payload.len()
+        );
+        let mut xref = XrefTable::default();
+        xref.entries.insert(4, XrefEntry::Offset(0));
+        xref.entries.insert(
+            5,
+            XrefEntry::Compressed {
+                stream_num: 4,
+                index: 0,
+            },
+        );
+        Document {
+            data: Arc::from(data.into_bytes()),
+            xref,
+            trailer: Dictionary::new(),
+            cache: RefCell::new(BTreeMap::new()),
+            decryption: None,
+            resolving_streams: RefCell::new(HashSet::new()),
+            xref_kind: XrefKind::Classic,
+        }
+    }
+
+    /// Témoin des tests #35 ci-dessous : un object stream bien formé se lit.
+    #[test]
+    fn resolve_reads_an_object_from_a_well_formed_object_stream() {
+        let doc = doc_with_object_stream(4, "5 0 ", "42");
+        assert_eq!(doc.resolve(ObjRef::new(5, 0)).unwrap().as_int(), Some(42));
+    }
+
+    /// AUDIT_2026-10-26.md #35 : `/First` négatif. `-1 as usize` valait
+    /// `usize::MAX`, et l'ajout de l'offset relatif débordait (panic en
+    /// debug) ; il faut une erreur, pas un panic ni une lecture décalée.
+    #[test]
+    fn resolve_rejects_a_negative_object_stream_first_offset() {
+        let doc = doc_with_object_stream(-1, "5 3 ", "42");
+        let err = doc.resolve(ObjRef::new(5, 0)).unwrap_err();
+        assert!(
+            matches!(&err, PdfError::InvalidObject(_, msg) if msg.contains("object stream 4")),
+            "{err:?}"
+        );
+    }
+
+    /// AUDIT_2026-10-26.md #35 : offset relatif négatif dans l'en-tête de
+    /// l'object stream (même débordement que ci-dessus, par l'autre terme).
+    #[test]
+    fn resolve_rejects_a_negative_relative_offset_in_an_object_stream() {
+        let doc = doc_with_object_stream(6, "5 -1 ", "42");
+        let err = doc.resolve(ObjRef::new(5, 0)).unwrap_err();
+        assert!(
+            matches!(&err, PdfError::InvalidObject(_, msg) if msg.contains("object stream 4")),
+            "{err:?}"
+        );
+    }
+
+    /// AUDIT_2026-10-26.md #35 : `/First` + offset positifs mais hors du
+    /// flux décodé (ici proche de `2^64`) : erreur explicite, pas de lecture
+    /// à une position arbitraire.
+    #[test]
+    fn resolve_rejects_an_object_stream_offset_past_the_end() {
+        let doc = doc_with_object_stream(i64::MAX, &format!("5 {} ", i64::MAX), "42");
+        let err = doc.resolve(ObjRef::new(5, 0)).unwrap_err();
+        assert!(
+            matches!(&err, PdfError::InvalidObject(_, msg) if msg.contains("object stream 4")),
+            "{err:?}"
+        );
+    }
+
+    /// AUDIT_2026-10-26.md #36 : un xref déclarant l'objet `u32::MAX` faisait
+    /// déborder `max + 1` (panic en debug, retour à l'objet 0 en release).
+    /// On attend le plus petit numéro libre, ici 2 (1 et 3 sont pris).
+    #[test]
+    fn next_free_object_num_does_not_overflow_on_u32_max() {
+        let mut doc = Document::open(minimal_pdf()).unwrap();
+        doc.xref.entries.remove(&2);
+        doc.xref.entries.insert(u32::MAX, XrefEntry::Offset(0));
+        assert_eq!(doc.next_free_object_num(), 2);
+
+        // Sans trou, le premier numéro après la séquence 1..=3 occupée.
+        doc.xref.entries.insert(2, XrefEntry::Offset(0));
+        assert_eq!(doc.next_free_object_num(), 4);
+    }
+
+    /// Le cas ordinaire de `next_free_object_num` reste `max + 1`, même s'il
+    /// existe des trous plus bas (on n'y recourt qu'en cas de débordement).
+    #[test]
+    fn next_free_object_num_is_max_plus_one_without_overflow() {
+        let mut doc = Document::open(minimal_pdf()).unwrap();
+        doc.xref.entries.remove(&2);
+        assert_eq!(doc.next_free_object_num(), 4);
     }
 
     #[test]

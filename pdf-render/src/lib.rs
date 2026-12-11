@@ -24,16 +24,18 @@
 //!   par exemple (voir `pdf-edit::EditSession::add_highlight_annotation`,
 //!   qui compense par une opacité constante plutôt qu'un vrai mode de
 //!   fusion, approximation documentée là).
-//! - Pas de traits pointillés (`Stroke` ne porte jamais de motif `d0`/`d1`)
-//!   ni d'ombrages/motifs (`sh`, `/Pattern` — absents de `DisplayItem`, donc
-//!   jamais émis par l'interpréteur en amont).
-//! - Modes de rendu de texte (`Tr`, ISO 32000-1 §9.3.3) non distingués :
-//!   `DisplayItem::Glyph` n'a pas de champ `render_mode`, donc `Tr 3`
-//!   (invisible — très courant sur une couche de texte OCR superposée à une
-//!   image scannée) et `Tr 7` (clip only) sont peints comme `Tr 0` (rempli),
-//!   au lieu de ne rien peindre — AUDIT_FIXES_2026-09-03.md #20 identifie
-//!   `Tr 3` comme la priorité pour une future passe (impact visible direct :
-//!   texte OCR qui apparaît par-dessus l'image qu'il est censé décrire).
+//! - Traits pointillés (`DisplayItem::Path::dash`, opérateur `d`) via
+//!   `tiny_skia::StrokeDash`, sauf si le motif produirait plus de
+//!   `DashPattern::MAX_DASHES_PER_PATH` tirets (voir `DashPattern::fits`) :
+//!   trait plein dans ce cas, comme côté GPU. Capuchons et jointures restent
+//!   ceux par défaut (`J`/`j`/`M` ignorés en amont).
+//! - Pas d'ombrages/motifs (`sh`, `/Pattern` — absents de `DisplayItem`,
+//!   donc jamais émis par l'interpréteur en amont).
+//! - Modes de rendu de texte (`Tr`, `DisplayItem::Glyph::render_mode`) :
+//!   remplissage, contour (couleur traçante, épaisseur courante), les deux,
+//!   ou rien (`Tr 3`, couche OCR invisible ; `Tr 7`). Le clip des modes 4 à
+//!   7 est déjà intégré par l'interpréteur dans `clip` des items suivants.
+//!   Le glyphe rempli garde un alpha de 1 (`ca` non appliqué au texte).
 
 use std::rc::Rc;
 
@@ -45,12 +47,12 @@ use std::rc::Rc;
 pub const MAX_RENDER_PIXELS: u64 = 50_000_000;
 
 use pdf_core::display::{
-    ClipStack, Color, DecodedImage, DisplayItem, DisplayList, FillRule, Matrix, PaintOp,
-    PathSegment,
+    ClipStack, Color, DashPattern, DecodedImage, DisplayItem, DisplayList, FillRule, Matrix,
+    PaintOp, PathSegment,
 };
 use tiny_skia::{
     Color as SkiaColor, FillRule as SkiaFillRule, Mask, Paint, Path, PathBuilder, Pixmap,
-    PixmapPaint, PixmapRef, Stroke, Transform,
+    PixmapPaint, PixmapRef, Stroke, StrokeDash, Transform,
 };
 
 /// Rasterise une page entière en se basant sur son `MediaBox`
@@ -175,6 +177,7 @@ fn render_to_pixmap(
             stroke_color,
             fill_alpha,
             stroke_alpha,
+            dash,
             line_width,
             clip,
             ..
@@ -208,6 +211,7 @@ fn render_to_pixmap(
                 paint_stroke.anti_alias = true;
                 let stroke = Stroke {
                     width: ((*line_width).max(0.1) * scale) as f32,
+                    dash: dash.as_ref().and_then(|d| skia_dash(d, segments, scale)),
                     ..Default::default()
                 };
                 pixmap.stroke_path(
@@ -223,23 +227,49 @@ fn render_to_pixmap(
             transform,
             color,
             clip,
+            render_mode,
+            stroke_color,
+            line_width,
             ..
         } = item
         {
+            // `Tr 3`/`Tr 7` : rien à peindre (le glyphe reste dans la
+            // display list pour l'extraction de texte).
+            if !render_mode.fills() && !render_mode.strokes() {
+                continue;
+            }
             let Some(path) = build_glyph_path(segments, transform, device) else {
                 continue;
             };
             let mask = mask_for(clip);
-            let mut paint_fill = Paint::default();
-            paint_fill.set_color(to_skia_color(*color, 1.0));
-            paint_fill.anti_alias = true;
-            pixmap.fill_path(
-                &path,
-                &paint_fill,
-                SkiaFillRule::Winding,
-                Transform::identity(),
-                mask.as_ref(),
-            );
+            if render_mode.fills() {
+                let mut paint_fill = Paint::default();
+                paint_fill.set_color(to_skia_color(*color, 1.0));
+                paint_fill.anti_alias = true;
+                pixmap.fill_path(
+                    &path,
+                    &paint_fill,
+                    SkiaFillRule::Winding,
+                    Transform::identity(),
+                    mask.as_ref(),
+                );
+            }
+            if render_mode.strokes() {
+                let mut paint_stroke = Paint::default();
+                paint_stroke.set_color(to_skia_color(*stroke_color, 1.0));
+                paint_stroke.anti_alias = true;
+                let stroke = Stroke {
+                    width: ((*line_width).max(0.1) * scale) as f32,
+                    ..Default::default()
+                };
+                pixmap.stroke_path(
+                    &path,
+                    &paint_stroke,
+                    &stroke,
+                    Transform::identity(),
+                    mask.as_ref(),
+                );
+            }
         } else if let DisplayItem::Image {
             pixels: Some(image),
             transform,
@@ -443,6 +473,21 @@ fn build_glyph_path(segments: &[PathSegment], transform: &Matrix, device: &Matri
     pb.finish()
 }
 
+/// Motif `tiny_skia` pour un trait dont les `segments` sont en espace page :
+/// longueurs mises à l'échelle du zoom (le chemin est rastérisé en espace
+/// device). `None` (trait plein) si le motif dépasserait le plafond de tirets
+/// partagé avec le GPU (`DashPattern::fits`) — `tiny_skia` abandonnerait
+/// sinon le trait entier au-delà de son propre plafond.
+fn skia_dash(dash: &DashPattern, segments: &[PathSegment], scale: f64) -> Option<StrokeDash> {
+    if !dash.fits(segments) {
+        return None;
+    }
+    StrokeDash::new(
+        dash.array.iter().map(|v| (v * scale) as f32).collect(),
+        (dash.phase * scale) as f32,
+    )
+}
+
 fn to_skia_color(color: Color, alpha: f64) -> SkiaColor {
     let (r, g, b) = match color {
         Color::Gray(g) => (g, g, g),
@@ -488,6 +533,7 @@ mod tests {
                 stroke_color: Color::default(),
                 fill_alpha: 1.0,
                 stroke_alpha: 1.0,
+                dash: None,
                 line_width: 1.0,
                 sets_clip: false,
                 clip: None,
@@ -624,6 +670,7 @@ mod tests {
                 stroke_color: Color::default(),
                 fill_alpha: 1.0,
                 stroke_alpha: 1.0,
+                dash: None,
                 line_width: 1.0,
                 sets_clip: false,
                 clip,
@@ -849,6 +896,7 @@ mod tests {
                 stroke_color: Color::default(),
                 fill_alpha: 1.0,
                 stroke_alpha: 1.0,
+                dash: None,
                 line_width: 1.0,
                 sets_clip: false,
                 clip: None,

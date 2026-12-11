@@ -24,6 +24,17 @@
 //!   marqué le stencil, ce qui accumule l'**intersection** des clips), puis
 //!   son contenu avec un test stencil "= profondeur totale". Un stencil de
 //!   0 (donc un `Always` pour le groupe non clippé) évite un test inutile.
+//! - **Pointillés** (`DisplayItem::Path::dash`) : `lyon` n'en gère pas, le
+//!   chemin est donc aplati puis découpé en tirets ici (`dash_lyon_path`)
+//!   avant la tessellation du trait — même sémantique que
+//!   `tiny_skia::StrokeDash` côté CPU (motif recommencé à chaque sous-chemin,
+//!   premier et dernier tirets d'un sous-chemin fermé raccordés), et même
+//!   repli sur un trait plein au-delà de `DashPattern::MAX_DASHES_PER_PATH`.
+//! - **Modes de rendu du texte** (`DisplayItem::Glyph::render_mode`, `Tr`) :
+//!   remplissage via le cache de glyphes ci-dessous, contour tessellé à
+//!   chaque occurrence (l'épaisseur dépend de la transformation, donc pas de
+//!   cache), rien pour `Tr 3`/`Tr 7`. Le clip texte (`Tr` 4 à 7) arrive déjà
+//!   sous forme de `ClipPath` ordinaire, géré par le stencil.
 //! - Glyphes tessellés une seule fois par `(font, code)` **par appel**
 //!   (voir `GlyphCache`) : le contour em-space est mis en cache après sa
 //!   première tessellation, puis simplement transformé (multiplication de
@@ -56,15 +67,16 @@
 //! linéaire, sans inversion d'axe (voir `PageToNdc`).
 
 use lyon::math::point;
-use lyon::path::Path as LyonPath;
+use lyon::path::iterator::PathIterator;
+use lyon::path::{Path as LyonPath, PathEvent};
 use lyon::tessellation::{
     BuffersBuilder, FillOptions, FillRule as LyonFillRule, FillTessellator, FillVertex,
     FillVertexConstructor, StrokeOptions, StrokeTessellator, StrokeVertex, StrokeVertexConstructor,
     VertexBuffers,
 };
 use pdf_core::display::{
-    ClipStack, Color, DecodedImage, DisplayItem, DisplayList, FillRule, Matrix, PaintOp,
-    PathSegment,
+    ClipStack, Color, DashPattern, DecodedImage, DisplayItem, DisplayList, FillRule, Matrix,
+    PaintOp, PathSegment,
 };
 use std::rc::Rc;
 
@@ -347,6 +359,15 @@ fn append_cached_glyph(
     out.indices.extend(indices.iter().map(|i| i + base));
 }
 
+/// Ajoute `extra` (déjà en NDC) à la fin de `out`, en décalant ses indices, et
+/// vide `extra`.
+fn append_geometry(out: &mut VertexBuffers<Vertex, u32>, extra: &mut VertexBuffers<Vertex, u32>) {
+    let base = out.vertices.len() as u32;
+    out.vertices.append(&mut extra.vertices);
+    out.indices
+        .extend(extra.indices.drain(..).map(|i| i + base));
+}
+
 fn to_rgba(color: Color, alpha: f64) -> [f32; 4] {
     let (r, g, b) = match color {
         Color::Gray(g) => (g, g, g),
@@ -425,6 +446,149 @@ fn build_lyon_path(segments: &[PathSegment]) -> Option<LyonPath> {
         return None;
     }
     Some(builder.build())
+}
+
+/// Garde-fou de terminaison de `dash_polyline` : nombre maximal de
+/// changements d'entrée du motif pour un chemin. `DashPattern::fits` borne
+/// déjà le nombre de tirets en amont ; ce plafond ne sert qu'à garantir
+/// qu'aucune entrée imprévue (arrondis flottants) ne fasse boucler.
+const MAX_DASH_STEPS: usize = 4 * DashPattern::MAX_DASHES_PER_PATH as usize;
+
+type DashPoint = (f64, f64);
+
+/// Découpe `path` (espace page) selon `dash` : aplatissement à `tolerance`,
+/// puis parcours de chaque sous-chemin en alternant tirets et espaces. `None`
+/// si le découpage dépasse le plafond de tirets (trait plein en repli, comme
+/// `pdf_render::skia_dash`) ; un chemin vide si aucun tiret n'est visible.
+fn dash_lyon_path(path: &LyonPath, dash: &DashPattern, tolerance: f32) -> Option<LyonPath> {
+    let mut dashes: Vec<Vec<DashPoint>> = Vec::new();
+    let mut polyline: Vec<DashPoint> = Vec::new();
+    let mut steps_left = MAX_DASH_STEPS;
+    let as_pt = |p: lyon::math::Point| (p.x as f64, p.y as f64);
+
+    for event in path.iter().flattened(tolerance) {
+        match event {
+            PathEvent::Begin { at } => {
+                polyline.clear();
+                polyline.push(as_pt(at));
+            }
+            PathEvent::Line { to, .. } => polyline.push(as_pt(to)),
+            PathEvent::End { first, close, .. } => {
+                if close {
+                    polyline.push(as_pt(first));
+                }
+                dash_polyline(&polyline, close, dash, &mut dashes, &mut steps_left);
+                polyline.clear();
+                if steps_left == 0 || dashes.len() as f64 > DashPattern::MAX_DASHES_PER_PATH {
+                    return None;
+                }
+            }
+            // Plus de courbes après `flattened`.
+            PathEvent::Quadratic { .. } | PathEvent::Cubic { .. } => {}
+        }
+    }
+
+    let mut builder = LyonPath::builder();
+    for dash_points in dashes.iter().filter(|d| d.len() >= 2) {
+        builder.begin(point(dash_points[0].0 as f32, dash_points[0].1 as f32));
+        for p in &dash_points[1..] {
+            builder.line_to(point(p.0 as f32, p.1 as f32));
+        }
+        builder.end(false);
+    }
+    Some(builder.build())
+}
+
+/// Découpe une polyligne (un sous-chemin aplati) en tirets, ajoutés à `out`.
+/// Le motif repart de sa phase à chaque sous-chemin (ISO 32000-1 §8.4.3.6).
+/// Pour un sous-chemin fermé commençant sur un tiret, ce premier tiret est
+/// raccordé au dernier s'il atteint la fin, pour que le coin de départ reçoive
+/// une jointure comme les autres (comportement de Skia/`tiny_skia`).
+fn dash_polyline(
+    points: &[DashPoint],
+    closed: bool,
+    dash: &DashPattern,
+    out: &mut Vec<Vec<DashPoint>>,
+    steps_left: &mut usize,
+) {
+    let n = dash.array.len();
+    if n == 0 || points.len() < 2 {
+        return;
+    }
+
+    // Position initiale dans le motif d'après la phase (< période, donc au
+    // plus `n` entrées à sauter).
+    let mut index = 0;
+    let mut remaining = dash.array[0];
+    let mut phase = dash.phase;
+    for _ in 0..=n {
+        if phase <= 0.0 {
+            break;
+        }
+        if phase >= remaining {
+            phase -= remaining;
+            index = (index + 1) % n;
+            remaining = dash.array[index];
+        } else {
+            remaining -= phase;
+            phase = 0.0;
+        }
+    }
+
+    let mut in_first_dash = closed && index % 2 == 0;
+    let mut first_dash: Option<Vec<DashPoint>> = None;
+    let mut current: Option<Vec<DashPoint>> = None;
+
+    for edge in points.windows(2) {
+        let (a, b) = (edge[0], edge[1]);
+        let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        if !len.is_finite() {
+            return;
+        }
+        let at = |t: f64| (a.0 + (b.0 - a.0) * t / len, a.1 + (b.1 - a.1) * t / len);
+        let mut t = 0.0;
+        while len - t > 0.0 {
+            let step = remaining.min(len - t);
+            if index % 2 == 0 && step > 0.0 {
+                let end = at(t + step);
+                match &mut current {
+                    Some(points) => points.push(end),
+                    None => current = Some(vec![at(t), end]),
+                }
+            }
+            t += step;
+            remaining -= step;
+            if remaining > 0.0 {
+                break; // arête consommée, l'entrée courante continue.
+            }
+            // Fin de l'entrée courante : clôt le tiret éventuel et passe à
+            // la suivante.
+            if let Some(done) = current.take() {
+                if in_first_dash {
+                    first_dash = Some(done);
+                } else {
+                    out.push(done);
+                }
+            }
+            in_first_dash = false;
+            index = (index + 1) % n;
+            remaining = dash.array[index];
+            if *steps_left == 0 {
+                return;
+            }
+            *steps_left -= 1;
+        }
+    }
+
+    match (current, first_dash) {
+        (Some(mut last), Some(first)) => {
+            last.extend_from_slice(&first[1..]);
+            out.push(last);
+        }
+        (Some(last), None) => out.push(last),
+        (None, Some(first)) => out.push(first),
+        (None, None) => {}
+    }
 }
 
 #[repr(C)]
@@ -531,6 +695,9 @@ fn group_items(display: &DisplayList, mapper: &PageToNdc, device_scale: f64) -> 
     let mut fill_tessellator = FillTessellator::new();
     let mut stroke_tessellator = StrokeTessellator::new();
     let mut glyph_cache: GlyphCache = GlyphCache::new();
+    // Contour d'un glyphe `Tr 1`/`2`/`5`/`6`, réutilisé d'un glyphe à l'autre
+    // (vidé par `append_geometry`) pour ne pas réallouer à chaque glyphe.
+    let mut glyph_stroke: VertexBuffers<Vertex, u32> = VertexBuffers::new();
 
     // Chemins de page (`Path`/`ClipPath`) : segments en espace page (points
     // PDF). Une tolérance lyon par défaut (0.1) est en unités de cet espace,
@@ -602,6 +769,7 @@ fn group_items(display: &DisplayList, mapper: &PageToNdc, device_scale: f64) -> 
                 stroke_color,
                 fill_alpha,
                 stroke_alpha,
+                dash,
                 line_width,
                 ..
             } => {
@@ -626,8 +794,14 @@ fn group_items(display: &DisplayList, mapper: &PageToNdc, device_scale: f64) -> 
                 if matches!(paint, PaintOp::Stroke | PaintOp::FillStroke) {
                     let options =
                         StrokeOptions::default().with_line_width(line_width.max(0.1) as f32);
+                    // Même décision que `pdf_render::skia_dash` : pointillés
+                    // seulement sous le plafond de tirets, trait plein sinon.
+                    let dashed = dash
+                        .as_ref()
+                        .filter(|d| d.fits(segments))
+                        .and_then(|d| dash_lyon_path(&path, d, path_tolerance));
                     let _ = stroke_tessellator.tessellate_path(
-                        &path,
+                        dashed.as_ref().unwrap_or(&path),
                         &options,
                         &mut BuffersBuilder::new(
                             pending,
@@ -645,8 +819,40 @@ fn group_items(display: &DisplayList, mapper: &PageToNdc, device_scale: f64) -> 
                 outline: Some(segments),
                 transform,
                 color,
+                render_mode,
+                stroke_color,
+                line_width,
                 ..
             } => {
+                if render_mode.strokes() {
+                    // Contour en espace page (l'épaisseur du trait ne suit
+                    // pas l'échelle du glyphe), comme `pdf_render`. Tessellé
+                    // à part pour être ajouté *après* le remplissage (`Tr 2`).
+                    let page_segments: Vec<PathSegment> =
+                        segments.iter().map(|s| s.transformed(transform)).collect();
+                    if let Some(path) = build_lyon_path(&page_segments) {
+                        let options = StrokeOptions::tolerance(path_tolerance)
+                            .with_line_width(line_width.max(0.1) as f32);
+                        let _ = stroke_tessellator.tessellate_path(
+                            &path,
+                            &options,
+                            &mut BuffersBuilder::new(
+                                &mut glyph_stroke,
+                                WithColor {
+                                    color: to_rgba(*stroke_color, 1.0),
+                                    mapper: *mapper,
+                                },
+                            ),
+                        );
+                    }
+                }
+                if !render_mode.fills() {
+                    // `Tr 1`/`Tr 5` : contour seul ; `Tr 3`/`Tr 7` : rien à
+                    // peindre (le glyphe reste dans la display list pour
+                    // l'extraction de texte).
+                    append_geometry(pending, &mut glyph_stroke);
+                    continue;
+                }
                 let cached = glyph_cache.entry((font.clone(), *code)).or_insert_with(|| {
                     let path = build_lyon_path(segments)?;
                     let mut geometry: VertexBuffers<[f32; 2], u32> = VertexBuffers::new();
@@ -673,6 +879,7 @@ fn group_items(display: &DisplayList, mapper: &PageToNdc, device_scale: f64) -> 
                 if let Some(geometry) = cached.as_ref() {
                     append_cached_glyph(geometry, transform, to_rgba(*color, 1.0), mapper, pending);
                 }
+                append_geometry(pending, &mut glyph_stroke);
             }
             DisplayItem::Glyph { outline: None, .. } => {}
             DisplayItem::Image {
@@ -1365,6 +1572,7 @@ mod tests {
                 stroke_color: Color::default(),
                 fill_alpha: 1.0,
                 stroke_alpha: 1.0,
+                dash: None,
                 line_width: 1.0,
                 sets_clip: false,
                 clip: None,
@@ -1485,6 +1693,7 @@ mod tests {
                 stroke_color: Color::default(),
                 fill_alpha: 1.0,
                 stroke_alpha: 1.0,
+                dash: None,
                 line_width: 1.0,
                 sets_clip: false,
                 clip: None,
@@ -1574,6 +1783,9 @@ mod tests {
             advance_is_estimated: false,
             outline: Some(outline.clone()),
             clip: None,
+            render_mode: pdf_core::display::TextRenderMode::Fill,
+            stroke_color: Color::Gray(0.0),
+            line_width: 1.0,
         };
         let display = DisplayList {
             items: vec![glyph_at(10.0, 10.0), glyph_at(70.0, 70.0)],
@@ -1616,6 +1828,7 @@ mod tests {
                 stroke_color: Color::Rgb(0.0, 0.0, 1.0),
                 fill_alpha: 1.0,
                 stroke_alpha: 1.0,
+                dash: None,
                 line_width: 4.0,
                 sets_clip: false,
                 clip: None,
@@ -1688,6 +1901,7 @@ mod tests {
                 stroke_color: Color::default(),
                 fill_alpha: 1.0,
                 stroke_alpha: 1.0,
+                dash: None,
                 line_width: 1.0,
                 sets_clip: false,
                 clip: None,
@@ -1833,6 +2047,7 @@ mod tests {
                 stroke_color: Color::default(),
                 fill_alpha: 1.0,
                 stroke_alpha: 1.0,
+                dash: None,
                 line_width: 1.0,
                 sets_clip: false,
                 clip,
@@ -1901,6 +2116,7 @@ mod tests {
             stroke_color: Color::default(),
             fill_alpha: 1.0,
             stroke_alpha: 1.0,
+            dash: None,
             line_width: 1.0,
             sets_clip: false,
             clip,
@@ -1955,5 +2171,92 @@ mod tests {
         assert_eq!((right.0, right.1, right.2), (255, 0, 0));
         let between = pixel(&page, 50, 50);
         assert_eq!((between.0, between.1, between.2), (255, 255, 255));
+    }
+
+    fn rounded(dashes: &[Vec<DashPoint>]) -> Vec<Vec<(i64, i64)>> {
+        dashes
+            .iter()
+            .map(|d| {
+                d.iter()
+                    .map(|p| (p.0.round() as i64, p.1.round() as i64))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// `[20 10] 5 d` sur un segment de 100 : la phase raccourcit le premier
+    /// tiret, le dernier est tronqué en fin de chemin.
+    #[test]
+    fn dash_polyline_applies_phase_on_an_open_line() {
+        let dash = DashPattern::new(vec![20.0, 10.0], 5.0).unwrap();
+        let mut out = Vec::new();
+        let mut steps = MAX_DASH_STEPS;
+        dash_polyline(
+            &[(0.0, 0.0), (100.0, 0.0)],
+            false,
+            &dash,
+            &mut out,
+            &mut steps,
+        );
+        assert_eq!(
+            rounded(&out),
+            vec![
+                vec![(0, 0), (15, 0)],
+                vec![(25, 0), (45, 0)],
+                vec![(55, 0), (75, 0)],
+                vec![(85, 0), (100, 0)],
+            ]
+        );
+    }
+
+    /// Sous-chemin fermé commençant sur un tiret qui court jusqu'à la fin :
+    /// premier et dernier tirets ne forment qu'une polyligne passant par le
+    /// coin de départ (jointure comme ailleurs, comportement de `tiny_skia`).
+    #[test]
+    fn dash_polyline_joins_first_and_last_dash_of_a_closed_subpath() {
+        // Carré de 10 (périmètre 40), motif [6 3] : tirets 0..6, 9..15,
+        // 18..24, 27..33 et 36..40 ; ce dernier se raccorde au premier.
+        let square = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 10.0),
+            (0.0, 10.0),
+            (0.0, 0.0),
+        ];
+        let dash = DashPattern::new(vec![6.0, 3.0], 0.0).unwrap();
+        let mut out = Vec::new();
+        let mut steps = MAX_DASH_STEPS;
+        dash_polyline(&square, true, &dash, &mut out, &mut steps);
+        let dashes = rounded(&out);
+        assert_eq!(dashes.len(), 4);
+        assert_eq!(dashes[3], vec![(0, 4), (0, 0), (6, 0)]);
+    }
+
+    /// Entrée hostile : même sans le contrôle `DashPattern::fits` en amont,
+    /// le découpage s'arrête au plafond de pas au lieu de boucler, et
+    /// `dash_lyon_path` signale l'échec (trait plein en repli).
+    #[test]
+    fn dash_splitting_is_bounded_for_tiny_patterns() {
+        let dash = DashPattern::new(vec![1e-6, 1e-6], 0.0).unwrap();
+        let mut out = Vec::new();
+        let mut steps = 1000;
+        dash_polyline(
+            &[(0.0, 0.0), (1000.0, 0.0)],
+            false,
+            &dash,
+            &mut out,
+            &mut steps,
+        );
+        assert_eq!(steps, 0);
+        assert!(out.len() <= 1000);
+
+        let path = build_lyon_path(&[
+            PathSegment::MoveTo((0.0, 0.0)),
+            PathSegment::LineTo((1000.0, 0.0)),
+        ])
+        .unwrap();
+        assert!(dash_lyon_path(&path, &dash, 0.1).is_none());
+        let reasonable = DashPattern::new(vec![3.0, 2.0], 0.0).unwrap();
+        assert!(dash_lyon_path(&path, &reasonable, 0.1).is_some());
     }
 }

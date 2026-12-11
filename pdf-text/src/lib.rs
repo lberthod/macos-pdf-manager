@@ -293,6 +293,9 @@ mod tests {
             advance_is_estimated: false,
             outline: None,
             clip: None,
+            render_mode: pdf_core::display::TextRenderMode::Fill,
+            stroke_color: Color::default(),
+            line_width: 1.0,
         }
     }
 
@@ -343,6 +346,57 @@ mod tests {
             items: vec![skipped, glyph_at('Y', 8.0, 700.0, 12.0)],
         };
         assert_eq!(extract_text(&display), "Y");
+    }
+
+    /// Couche OCR typique d'un scan : texte en `Tr 3` (invisible). Les
+    /// moteurs de rendu ne le peignent pas (voir `pdf-render`'s
+    /// `tr3_paints_nothing_but_stays_extractable`), mais il doit rester
+    /// extractible et cherchable — quel que soit le mode `Tr`.
+    #[test]
+    fn invisible_text_is_still_extracted_and_searchable() {
+        use pdf_core::interp::Interpreter;
+        use pdf_core::Document;
+
+        let content = "BT /F1 30 Tf 3 Tr 10 40 Td (Invisible OCR) Tj ET \
+                       BT /F1 30 Tf 7 Tr 10 80 Td (Clip) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 120] \
+             /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 \
+             /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> >> >> \
+             /Contents 4 0 R >>"
+                .to_string(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref_offset = bytes.len();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
+        for off in &offsets {
+            xref.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        xref.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF",
+            offsets.len() + 1
+        ));
+        bytes.extend_from_slice(xref.as_bytes());
+
+        let doc = Document::open(bytes).unwrap();
+        let page = doc.page(0).unwrap();
+        let content = doc.page_content(&page).unwrap();
+        let display = Interpreter::run_page(&doc, page.resources.clone(), &content).unwrap();
+
+        let page_text = extract_page_text(&display);
+        assert_eq!(page_text.text(), "Invisible OCR\nClip");
+        assert_eq!(page_text.find_matches("ocr").len(), 1);
     }
 
     #[test]

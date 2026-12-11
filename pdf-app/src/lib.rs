@@ -462,6 +462,33 @@ impl Session {
         Ok(())
     }
 
+    /// Applique une opération d'édition puis rafraîchit le document affiché
+    /// (`refresh_after_edit`) ; si l'une ou l'autre échoue, la session
+    /// d'édition revient exactement à son état d'avant (`EditSession::
+    /// rollback_to`). Refuse d'abord toute édition d'un document chiffré
+    /// (`reject_if_encrypted`).
+    ///
+    /// Audit 2026-10-26 #40 : quand `to_bytes` échouait après une édition
+    /// réussie (document ouvert par reconstruction de sa xref, comme
+    /// `corrupted_missing_xref.pdf`), l'opération restait dans les piles
+    /// d'objets en attente et d'annulation : l'édition était annoncée en
+    /// échec, mais `is_dirty` devenait vrai et toute sauvegarde échouait,
+    /// d'où une invite « modifications non enregistrées » impossible à
+    /// satisfaire. Une édition qui échoue à mi-chemin laissait de même ses
+    /// objets déjà alloués dans `pending`.
+    fn apply_edit(
+        &mut self,
+        edit: impl FnOnce(&mut pdf_edit::EditSession) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.reject_if_encrypted()?;
+        let mark = self.edit.mark();
+        let result = edit(&mut self.edit).and_then(|()| self.refresh_after_edit());
+        if result.is_err() {
+            self.edit.rollback_to(mark);
+        }
+        result
+    }
+
     /// Ajoute une annotation `/Highlight` sur la page courante (voir
     /// `pdf_edit::EditSession::add_highlight_annotation`) et rafraîchit
     /// immédiatement le rendu pour qu'elle soit visible sans sauvegarder.
@@ -470,10 +497,8 @@ impl Session {
         rect: [f64; 4],
         color: (f32, f32, f32),
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit
-            .add_highlight_annotation(self.page_index, rect, color, vec![])?;
-        self.refresh_after_edit()
+        let page = self.page_index;
+        self.apply_edit(|edit| edit.add_highlight_annotation(page, rect, color, vec![]))
     }
 
     /// Ajoute une annotation `/FreeText` (Sprint 17+, 6a) sur la page
@@ -485,10 +510,8 @@ impl Session {
         font_size: f64,
         color: (f32, f32, f32),
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit
-            .add_free_text_annotation(self.page_index, rect, text, font_size, color)?;
-        self.refresh_after_edit()
+        let page = self.page_index;
+        self.apply_edit(|edit| edit.add_free_text_annotation(page, rect, text, font_size, color))
     }
 
     /// Souligne la sélection de texte courante (Sprint 20, voir
@@ -498,10 +521,8 @@ impl Session {
         rect: [f64; 4],
         color: (f32, f32, f32),
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit
-            .add_underline_annotation(self.page_index, rect, color)?;
-        self.refresh_after_edit()
+        let page = self.page_index;
+        self.apply_edit(|edit| edit.add_underline_annotation(page, rect, color))
     }
 
     /// Barre la sélection de texte courante (Sprint 20, voir
@@ -511,10 +532,8 @@ impl Session {
         rect: [f64; 4],
         color: (f32, f32, f32),
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit
-            .add_strikeout_annotation(self.page_index, rect, color)?;
-        self.refresh_after_edit()
+        let page = self.page_index;
+        self.apply_edit(|edit| edit.add_strikeout_annotation(page, rect, color))
     }
 
     /// Remplace (par superposition : masque + redessine, voir
@@ -529,16 +548,10 @@ impl Session {
         text_color: (f32, f32, f32),
         background: (f32, f32, f32),
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.replace_text_with_overlay(
-            self.page_index,
-            rect,
-            text,
-            font_size,
-            text_color,
-            background,
-        )?;
-        self.refresh_after_edit()
+        let page = self.page_index;
+        self.apply_edit(|edit| {
+            edit.replace_text_with_overlay(page, rect, text, font_size, text_color, background)
+        })
     }
 
     /// Caviardage sécurisé de `rect` sur la page courante (voir
@@ -548,10 +561,10 @@ impl Session {
     /// usage). Marque la session pour que `save_edits_in_place` bascule sur
     /// `EditSession::save_redacted` (voir sa doc).
     pub fn redact_on_current_page(&mut self, rect: [f64; 4]) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.redact_region(self.page_index, rect)?;
+        let page = self.page_index;
+        self.apply_edit(|edit| edit.redact_region(page, rect))?;
         self.has_redaction = true;
-        self.refresh_after_edit()
+        Ok(())
     }
 
     /// Déplace/redimensionne l'annotation d'indice `annot_index` de la page
@@ -562,10 +575,8 @@ impl Session {
         annot_index: usize,
         new_rect: [f64; 4],
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit
-            .set_annotation_rect(self.page_index, annot_index, new_rect)?;
-        self.refresh_after_edit()
+        let page = self.page_index;
+        self.apply_edit(|edit| edit.set_annotation_rect(page, annot_index, new_rect))
     }
 
     /// Change la couleur/opacité de l'annotation d'indice `annot_index` de
@@ -578,18 +589,15 @@ impl Session {
         color: (f32, f32, f32),
         opacity: f64,
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit
-            .set_annotation_style(self.page_index, annot_index, color, opacity)?;
-        self.refresh_after_edit()
+        let page = self.page_index;
+        self.apply_edit(|edit| edit.set_annotation_style(page, annot_index, color, opacity))
     }
 
     /// Retire l'annotation d'indice `annot_index` de la page courante (voir
     /// `pdf_edit::EditSession::remove_annotation`) et rafraîchit le rendu.
     pub fn remove_annotation_on_current_page(&mut self, annot_index: usize) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.remove_annotation(self.page_index, annot_index)?;
-        self.refresh_after_edit()
+        let page = self.page_index;
+        self.apply_edit(|edit| edit.remove_annotation(page, annot_index))
     }
 
     /// Liste les annotations visibles de la page courante (Sprint 20) — même
@@ -701,9 +709,7 @@ impl Session {
         field_name: &str,
         value: &str,
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.set_form_field_value(field_name, value)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.set_form_field_value(field_name, value))
     }
 
     /// Liste les cases à cocher de la page courante (voir
@@ -744,9 +750,7 @@ impl Session {
         field_name: &str,
         checked: bool,
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.set_checkbox_field_value(field_name, checked)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.set_checkbox_field_value(field_name, checked))
     }
 
     /// Liste les groupes de boutons radio de la page courante (voir
@@ -797,9 +801,7 @@ impl Session {
         field_name: &str,
         option_index: usize,
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.set_radio_group_value(field_name, option_index)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.set_radio_group_value(field_name, option_index))
     }
 
     /// Liste les champs liste/menu déroulant de la page courante (voir
@@ -839,9 +841,7 @@ impl Session {
         field_name: &str,
         option_index: usize,
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.set_choice_field_value(field_name, option_index)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.set_choice_field_value(field_name, option_index))
     }
 
     /// Insère une page blanche à `at_index` (Sprint 19, câblage `pdf-ui` de
@@ -849,12 +849,10 @@ impl Session {
     /// la page courante si le document en a au moins une, sinon une page
     /// Lettre US par défaut (612×792pt).
     pub fn insert_blank_page_at(&mut self, at_index: usize) -> Result<(), String> {
-        self.reject_if_encrypted()?;
         let media_box = self
             .current_page_media_box()
             .unwrap_or([0.0, 0.0, 612.0, 792.0]);
-        self.edit.insert_blank_page(at_index, media_box)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.insert_blank_page(at_index, media_box))
     }
 
     /// Insère une nouvelle page à `at_index` dont le contenu est l'image
@@ -865,45 +863,35 @@ impl Session {
         at_index: usize,
         jpeg_bytes: &[u8],
     ) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.insert_image_page(at_index, jpeg_bytes)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.insert_image_page(at_index, jpeg_bytes))
     }
 
     /// Supprime la page `index` (voir `pdf_edit::EditSession::delete_page`).
     pub fn delete_page_at(&mut self, index: usize) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.delete_page(index)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.delete_page(index))
     }
 
     /// Déplace la page `from` à la position `to` (voir
     /// `pdf_edit::EditSession::move_page`) — utilisé par le glisser-déposer
     /// des miniatures.
     pub fn move_page(&mut self, from: usize, to: usize) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.move_page(from, to)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.move_page(from, to))
     }
 
     /// Ajoute `delta` degrés (multiple de 90) à la rotation persistée de la
     /// page `index` (voir `pdf_edit::EditSession::rotate_page` — distinct
     /// d'une rotation de vue éphémère, qui n'existe pas dans ce viewer).
     pub fn rotate_page_at(&mut self, index: usize, delta: i32) -> Result<(), String> {
-        self.reject_if_encrypted()?;
-        self.edit.rotate_page(index, delta)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.rotate_page(index, delta))
     }
 
     /// Concatène la totalité du PDF situé à `source_path` à la fin du
     /// document courant (voir `pdf_edit::EditSession::merge_document`) —
     /// ouvre `source_path` en lecture seule, ne modifie jamais ce fichier.
     pub fn merge_document_from_path(&mut self, source_path: &Path) -> Result<(), String> {
-        self.reject_if_encrypted()?;
         let bytes = std::fs::read(source_path).map_err(|e| e.to_string())?;
         let source = Document::open(bytes).map_err(|e| e.to_string())?;
-        self.edit.merge_document(&source)?;
-        self.refresh_after_edit()
+        self.apply_edit(|edit| edit.merge_document(&source))
     }
 
     /// Extrait `indices` du document courant (état actuel, y compris les
@@ -2131,5 +2119,30 @@ mod tests {
             "métadonnées reprises après un caviardage"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// Audit 2026-10-26 #40 : sur un fichier ouvert par reconstruction de sa
+    /// xref, l'édition réussit mais `to_bytes` échoue. L'opération restait
+    /// dans les piles : `is_dirty` devenait vrai, toute sauvegarde échouait
+    /// et l'impression (qui renvoie sinon les octets d'origine) aussi.
+    #[test]
+    fn an_edit_whose_result_cannot_be_written_is_rolled_back() {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../pdf-core/tests/fixtures/corrupted_missing_xref.pdf");
+        let mut session = Session::open(&path).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let pages = session.page_count();
+
+        assert!(session
+            .add_highlight_on_current_page([10.0, 10.0, 50.0, 30.0], (1.0, 1.0, 0.0))
+            .is_err());
+        assert!(!session.is_dirty(), "édition annulée : rien à enregistrer");
+        assert!(!session.can_undo_edit());
+        assert_eq!(session.current_bytes().unwrap(), original);
+
+        assert!(session.insert_blank_page_at(0).is_err());
+        assert!(!session.is_dirty());
+        assert_eq!(session.page_count(), pages);
+        assert_eq!(session.current_bytes().unwrap(), original);
     }
 }

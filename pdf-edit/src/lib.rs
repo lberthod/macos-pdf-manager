@@ -46,9 +46,43 @@ mod redact;
 /// **existant** modifié, sa valeur avant (`undo`) et après (`redo`)
 /// l'opération. Les objets nouvellement créés par l'opération ne sont pas
 /// listés ici (voir la doc de module).
+///
+/// Chaque objet est désigné par sa référence complète, génération comprise
+/// (audit 2026-10-26 #39) : un objet dont l'entrée xref porte une génération
+/// non nulle doit être réécrit `N G obj`, sinon les références `N G R` qui
+/// le désignent ne le retrouvent plus chez un lecteur strict. Un même objet
+/// peut apparaître plusieurs fois (une opération de page qui aplatit l'arbre
+/// puis retouche le catalogue) : `commit`/`redo` appliquent les entrées dans
+/// l'ordre, `undo` en ordre inverse.
 #[derive(Debug, Clone)]
 struct EditOp {
-    modified: Vec<(u32, Object, Object)>,
+    modified: Vec<(ObjRef, Object, Object)>,
+    /// Objets de `modified` absents de `pending` avant cette opération : les
+    /// annuler par `rollback_to` les retire de `pending` plutôt que d'y
+    /// réécrire leur valeur d'origine (voir `EditMark`).
+    first_touched: Vec<u32>,
+    /// Pile `redo` vidée par le `commit` de cette opération, rendue par
+    /// `rollback_to`.
+    cleared_redo: Vec<EditOp>,
+}
+
+impl EditOp {
+    fn new(modified: Vec<(ObjRef, Object, Object)>) -> Self {
+        Self {
+            modified,
+            first_touched: Vec::new(),
+            cleared_redo: Vec::new(),
+        }
+    }
+}
+
+/// Point de reprise pris avant une édition (`EditSession::mark`), auquel
+/// `EditSession::rollback_to` ramène la session si l'édition échoue ou si
+/// son résultat ne peut pas être sérialisé (audit 2026-10-26 #40).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EditMark {
+    undo_len: usize,
+    next_num: u32,
 }
 
 /// État de l'arbre de pages une fois "aplati" (Sprint 15-16) — voir
@@ -124,9 +158,12 @@ pub struct ChoiceFieldInfo {
 pub struct EditSession {
     doc: Document,
     /// Objets nouveaux ou mis à jour, pas encore écrits sur disque —
-    /// numéro d'objet -> valeur courante (génération toujours 0 : ce moteur
-    /// ne gère pas la réutilisation de numéros de générations précédentes).
+    /// numéro d'objet -> valeur courante (génération dans `generations`).
     pending: std::collections::BTreeMap<u32, Object>,
+    /// Génération des objets existants modifiés dont l'entrée xref n'est pas
+    /// 0 (audit 2026-10-26 #39), relevée sur la référence par laquelle chaque
+    /// opération les a atteints. Absent : génération 0.
+    generations: HashMap<u32, u16>,
     next_num: u32,
     undo_stack: Vec<EditOp>,
     redo_stack: Vec<EditOp>,
@@ -171,6 +208,7 @@ impl EditSession {
         Ok(Self {
             doc,
             pending: std::collections::BTreeMap::new(),
+            generations: HashMap::new(),
             next_num,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -227,8 +265,8 @@ impl EditSession {
         let Some(op) = self.undo_stack.pop() else {
             return false;
         };
-        for (num, before, _after) in &op.modified {
-            self.pending.insert(*num, before.clone());
+        for (r, before, _after) in op.modified.iter().rev() {
+            self.pending.insert(r.num, before.clone());
         }
         self.redo_stack.push(op);
         self.sync_page_tree();
@@ -239,8 +277,8 @@ impl EditSession {
         let Some(op) = self.redo_stack.pop() else {
             return false;
         };
-        for (num, _before, after) in &op.modified {
-            self.pending.insert(*num, after.clone());
+        for (r, _before, after) in &op.modified {
+            self.pending.insert(r.num, after.clone());
         }
         self.undo_stack.push(op);
         self.sync_page_tree();
@@ -399,12 +437,566 @@ impl EditSession {
         Ok(Some(filtered))
     }
 
-    fn commit(&mut self, op: EditOp) {
-        for (num, _before, after) in &op.modified {
-            self.pending.insert(*num, after.clone());
+    fn commit(&mut self, mut op: EditOp) {
+        op.first_touched.clear();
+        for (r, _before, after) in &op.modified {
+            if r.gen != 0 {
+                self.generations.insert(r.num, r.gen);
+            }
+            if self.pending.insert(r.num, after.clone()).is_none() {
+                op.first_touched.push(r.num);
+            }
         }
+        op.cleared_redo = std::mem::take(&mut self.redo_stack);
         self.undo_stack.push(op);
-        self.redo_stack.clear();
+    }
+
+    /// Valeur de l'objet `num` en tenant compte des modifications `staged`
+    /// d'une opération en cours de construction, pas encore passées par
+    /// `commit` : la dernière valeur « après » qui le concerne, sinon sa
+    /// valeur courante. Indispensable quand une opération retouche deux fois
+    /// le même objet (le catalogue, modifié par `ensure_flat_page_tree` puis
+    /// par la mise à jour de `/AcroForm`) : relire `current` perdrait la
+    /// première modification.
+    fn staged(&self, num: u32, staged: &[(ObjRef, Object, Object)]) -> Result<Object, String> {
+        match staged.iter().rev().find(|(r, _, _)| r.num == num) {
+            Some((_, _, after)) => Ok(after.clone()),
+            None => self.current(num),
+        }
+    }
+
+    /// Ajoute à `staged` le remplacement de l'objet `r` par `after`, sa valeur
+    /// « avant » étant lue par `staged`.
+    fn stage(
+        &self,
+        staged: &mut Vec<(ObjRef, Object, Object)>,
+        r: ObjRef,
+        after: Object,
+    ) -> Result<(), String> {
+        let before = self.staged(r.num, staged)?;
+        staged.push((r, before, after));
+        Ok(())
+    }
+
+    /// Point de reprise pour `rollback_to` (audit 2026-10-26 #40), à prendre
+    /// juste avant une édition.
+    pub fn mark(&self) -> EditMark {
+        EditMark {
+            undo_len: self.undo_stack.len(),
+            next_num: self.next_num,
+        }
+    }
+
+    /// Ramène la session à l'état de `mark`, comme si les éditions faites
+    /// depuis n'avaient jamais eu lieu : leurs opérations quittent la pile
+    /// `undo` sans entrer dans la pile `redo` (qui retrouve son contenu
+    /// d'avant), et les objets qu'elles ont créés ou touchés pour la première
+    /// fois quittent `pending`. Sert quand une édition réussie produit un
+    /// document que `to_bytes` ne sait pas écrire (fichier ouvert par
+    /// reconstruction de sa xref, par exemple) : l'opération restait sinon
+    /// dans la pile, la session se disait modifiée et toute sauvegarde
+    /// échouait. Sert aussi après une édition qui échoue à mi-chemin et a
+    /// déjà alloué des objets.
+    ///
+    /// Sans effet si `mark` ne précède pas l'état courant (une opération a
+    /// été annulée par `undo` depuis).
+    pub fn rollback_to(&mut self, mark: EditMark) {
+        if self.undo_stack.len() < mark.undo_len || self.next_num < mark.next_num {
+            return;
+        }
+        while self.undo_stack.len() > mark.undo_len {
+            let Some(op) = self.undo_stack.pop() else {
+                break;
+            };
+            for (r, before, _after) in op.modified.iter().rev() {
+                self.pending.insert(r.num, before.clone());
+            }
+            for num in &op.first_touched {
+                self.pending.remove(num);
+            }
+            self.redo_stack = op.cleared_redo;
+        }
+        // Objets créés depuis `mark` : plus référencés par aucun objet resté
+        // dans `pending` une fois les modifications ci-dessus défaites.
+        let _ = self.pending.split_off(&mark.next_num);
+        self.next_num = mark.next_num;
+        if self.flat_pages_node.is_some_and(|r| r.num >= mark.next_num) {
+            self.flat_pages_node = None;
+            self.page_tree = None;
+        }
+        self.sync_page_tree();
+    }
+
+    /// Référence et dictionnaire du catalogue dans l'état `staged`, et son
+    /// `/AcroForm` s'il en a un : référence de l'objet qui le porte (`None`
+    /// s'il est direct dans le catalogue) et dictionnaire.
+    fn acroform_slot(
+        &self,
+        staged: &[(ObjRef, Object, Object)],
+    ) -> Result<(ObjRef, Option<ObjRef>, Option<Dictionary>), String> {
+        let root_ref = self
+            .doc
+            .trailer()
+            .get("Root")
+            .and_then(|o| o.as_reference())
+            .ok_or_else(|| "trailer /Root is not an indirect reference".to_string())?;
+        let root = self.staged(root_ref.num, staged)?;
+        let root = root
+            .as_dict()
+            .ok_or_else(|| "/Root is not a dictionary".to_string())?;
+        Ok(match root.get("AcroForm") {
+            Some(Object::Reference(r)) => (
+                root_ref,
+                Some(*r),
+                self.staged(r.num, staged)
+                    .ok()
+                    .and_then(|o| o.as_dict().cloned()),
+            ),
+            Some(Object::Dictionary(d)) => (root_ref, None, Some(d.clone())),
+            _ => (root_ref, None, None),
+        })
+    }
+
+    /// Enregistre dans `staged` le nouveau dictionnaire `/AcroForm`, là où
+    /// `acroform_slot` l'a trouvé (objet séparé, ou catalogue s'il y est
+    /// direct ou absent).
+    fn stage_acroform(
+        &self,
+        staged: &mut Vec<(ObjRef, Object, Object)>,
+        root_ref: ObjRef,
+        acroform_ref: Option<ObjRef>,
+        acroform: Dictionary,
+    ) -> Result<(), String> {
+        if let Some(r) = acroform_ref {
+            return self.stage(staged, r, Object::Dictionary(acroform));
+        }
+        let mut root = self
+            .staged(root_ref.num, staged)?
+            .as_dict()
+            .cloned()
+            .ok_or_else(|| "/Root is not a dictionary".to_string())?;
+        root.insert("AcroForm", Object::Dictionary(acroform));
+        self.stage(staged, root_ref, Object::Dictionary(root))
+    }
+
+    /// Tableau `key` (`/Fields`, `/CO`) de `acroform` dans l'état `staged` :
+    /// référence de l'objet tableau s'il est indirect, et ses éléments.
+    fn acroform_list(
+        &self,
+        acroform: &Dictionary,
+        key: &str,
+        staged: &[(ObjRef, Object, Object)],
+    ) -> (Option<ObjRef>, Vec<Object>) {
+        match acroform.get(key) {
+            Some(Object::Reference(r)) => (
+                Some(*r),
+                self.staged(r.num, staged)
+                    .ok()
+                    .and_then(|o| o.as_array().map(<[Object]>::to_vec))
+                    .unwrap_or_default(),
+            ),
+            Some(Object::Array(items)) => (None, items.clone()),
+            _ => (None, Vec::new()),
+        }
+    }
+
+    /// Écrit `items` comme nouveau tableau `key` d'`acroform` : dans l'objet
+    /// tableau `list_ref` s'il est indirect, sinon directement dans
+    /// `acroform` (que l'appelant doit alors enregistrer).
+    fn stage_acroform_list(
+        &self,
+        staged: &mut Vec<(ObjRef, Object, Object)>,
+        acroform: &mut Dictionary,
+        key: &str,
+        list_ref: Option<ObjRef>,
+        items: Vec<Object>,
+    ) -> Result<(), String> {
+        match list_ref {
+            Some(r) => self.stage(staged, r, Object::Array(items)),
+            None => {
+                acroform.insert(key, Object::Array(items));
+                Ok(())
+            }
+        }
+    }
+
+    /// Champs de premier niveau de `/AcroForm /Fields` dans l'état courant
+    /// (catalogue et formulaire lus dans `pending` d'abord) : une page
+    /// supprimée ou fusionnée met `/Fields` à jour (audit 2026-10-26 #25), ce
+    /// que la lecture du document d'origine ne verrait pas avant une
+    /// sauvegarde.
+    ///
+    /// Un `/Root` direct dans le trailer (invalide, mais lisible) est lu tel
+    /// quel dans le document d'origine, comme avant.
+    fn current_top_level_fields(&self) -> Result<Vec<Object>, String> {
+        let acroform = match self.acroform_slot(&[]) {
+            Ok((_, _, acroform)) => acroform,
+            Err(_) => {
+                let root = self.doc.root().map_err(|e| e.to_string())?;
+                root.get("AcroForm")
+                    .and_then(|o| self.resolve_current(o).ok())
+                    .and_then(|o| o.as_dict().cloned())
+            }
+        };
+        Ok(acroform
+            .map(|acroform| self.acroform_list(&acroform, "Fields", &[]).1)
+            .unwrap_or_default())
+    }
+
+    /// Retire de l'état `staged` les références que la suppression de la page
+    /// `page_ref` laisse pendantes (audit 2026-10-26 #25) :
+    ///
+    /// - dans `/AcroForm /Fields` (et `/CO`), un champ dont tous les widgets
+    ///   étaient sur cette page disparaît, et un champ qui en garde ailleurs
+    ///   perd seulement ceux-là de ses `/Kids`. Un widget est sur la page s'il
+    ///   figure dans ses `/Annots` ou si son `/P` la désigne. Un champ sans
+    ///   aucun widget (champ calculé masqué) est conservé ;
+    /// - dans `/Outlines`, un signet qui menait à cette page perd sa
+    ///   destination (`/Dest`, ou `/A` d'une action `GoTo`) mais reste dans
+    ///   l'arbre, comme le fait Acrobat. Les destinations nommées ne sont pas
+    ///   suivies.
+    ///
+    /// Les champs et signets supprimés restaient référencés : un lecteur
+    /// listait des champs dont le widget, avec sa valeur, n'était plus sur
+    /// aucune page, et des signets vers une page absente.
+    fn prune_references_to_page(
+        &self,
+        page_ref: ObjRef,
+        staged: &mut Vec<(ObjRef, Object, Object)>,
+    ) -> Result<(), String> {
+        let page = self.staged(page_ref.num, staged)?;
+        let mut removed_widgets = std::collections::HashSet::new();
+        if let Some(annots) = page.as_dict().and_then(|d| d.get("Annots")) {
+            if let Ok(Object::Array(items)) = self.resolve_staged(annots, staged) {
+                removed_widgets
+                    .extend(items.iter().filter_map(|o| o.as_reference()).map(|r| r.num));
+            }
+        }
+
+        let (root_ref, acroform_ref, acroform) = self.acroform_slot(staged)?;
+        if let Some(mut acroform) = acroform {
+            let mut decisions = HashMap::new();
+            let mut acroform_changed = false;
+            for key in ["Fields", "CO"] {
+                let (list_ref, items) = self.acroform_list(&acroform, key, staged);
+                let mut kept = Vec::with_capacity(items.len());
+                for item in &items {
+                    let keep = match item.as_reference() {
+                        Some(r) => self.prune_field(
+                            r,
+                            page_ref,
+                            &removed_widgets,
+                            staged,
+                            &mut decisions,
+                            0,
+                        )?,
+                        None => true,
+                    };
+                    if keep {
+                        kept.push(item.clone());
+                    }
+                }
+                if kept.len() != items.len() {
+                    acroform_changed |= list_ref.is_none();
+                    self.stage_acroform_list(staged, &mut acroform, key, list_ref, kept)?;
+                }
+            }
+            if acroform_changed {
+                self.stage_acroform(staged, root_ref, acroform_ref, acroform)?;
+            }
+        }
+
+        let root = self.staged(root_ref.num, staged)?;
+        let outlines = root
+            .as_dict()
+            .and_then(|d| d.get("Outlines"))
+            .and_then(|o| self.resolve_staged(o, staged).ok());
+        let mut stack: Vec<ObjRef> = outlines
+            .as_ref()
+            .and_then(|o| o.as_dict())
+            .and_then(|d| d.get("First"))
+            .and_then(|o| o.as_reference())
+            .into_iter()
+            .collect();
+        let mut visited = std::collections::HashSet::new();
+        while let Some(item_ref) = stack.pop() {
+            if visited.len() >= MAX_OUTLINE_ITEMS || !visited.insert(item_ref.num) {
+                continue;
+            }
+            let Some(mut item) = self
+                .staged(item_ref.num, staged)
+                .ok()
+                .and_then(|o| o.as_dict().cloned())
+            else {
+                continue;
+            };
+            for key in ["Next", "First"] {
+                if let Some(r) = item.get(key).and_then(|o| o.as_reference()) {
+                    stack.push(r);
+                }
+            }
+            let dest_is_gone = |dest: &Object| {
+                self.resolve_staged(dest, staged)
+                    .ok()
+                    .and_then(|d| d.as_array().and_then(|a| a.first()).cloned())
+                    .and_then(|first| first.as_reference())
+                    .is_some_and(|r| r.num == page_ref.num)
+            };
+            let mut changed = false;
+            if item.get("Dest").is_some_and(dest_is_gone) {
+                item.remove("Dest");
+                changed = true;
+            }
+            let goto_is_gone = item
+                .get("A")
+                .and_then(|a| self.resolve_staged(a, staged).ok())
+                .and_then(|a| a.as_dict().cloned())
+                .is_some_and(|a| {
+                    a.get("S").and_then(|s| s.as_name()) == Some("GoTo")
+                        && a.get("D").is_some_and(dest_is_gone)
+                });
+            if goto_is_gone {
+                item.remove("A");
+                changed = true;
+            }
+            if changed {
+                self.stage(staged, item_ref, Object::Dictionary(item))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Le champ `field` survit-il à la suppression de la page `page_ref` ?
+    /// Voir `prune_references_to_page`. Enregistre dans `staged` la nouvelle
+    /// liste `/Kids` d'un champ conservé qui perd des widgets. Mémoïsé dans
+    /// `decisions`, qui arrête aussi un cycle (décision provisoire : conservé).
+    fn prune_field(
+        &self,
+        field: ObjRef,
+        page_ref: ObjRef,
+        removed_widgets: &std::collections::HashSet<u32>,
+        staged: &mut Vec<(ObjRef, Object, Object)>,
+        decisions: &mut HashMap<u32, bool>,
+        depth: usize,
+    ) -> Result<bool, String> {
+        if let Some(&decided) = decisions.get(&field.num) {
+            return Ok(decided);
+        }
+        decisions.insert(field.num, true);
+        if depth > MAX_FIELD_TREE_DEPTH {
+            return Ok(true);
+        }
+        let Some(dict) = self
+            .staged(field.num, staged)
+            .ok()
+            .and_then(|o| o.as_dict().cloned())
+        else {
+            return Ok(true);
+        };
+
+        let keep = if dict.get("Subtype").and_then(|s| s.as_name()) == Some("Widget") {
+            let on_page = removed_widgets.contains(&field.num)
+                || dict.get("P").and_then(|p| p.as_reference()).map(|p| p.num)
+                    == Some(page_ref.num);
+            !on_page
+        } else {
+            let (kids_ref, kids) = match dict.get("Kids") {
+                Some(Object::Reference(r)) => (
+                    Some(*r),
+                    self.staged(r.num, staged)
+                        .ok()
+                        .and_then(|o| o.as_array().map(<[Object]>::to_vec))
+                        .unwrap_or_default(),
+                ),
+                Some(Object::Array(items)) => (None, items.clone()),
+                _ => (None, Vec::new()),
+            };
+            let mut kept = Vec::with_capacity(kids.len());
+            for kid in &kids {
+                let keep_kid = match kid.as_reference() {
+                    Some(r) => self.prune_field(
+                        r,
+                        page_ref,
+                        removed_widgets,
+                        staged,
+                        decisions,
+                        depth + 1,
+                    )?,
+                    None => true,
+                };
+                if keep_kid {
+                    kept.push(kid.clone());
+                }
+            }
+            if kept.len() == kids.len() {
+                true
+            } else if kept.is_empty() {
+                false
+            } else {
+                match kids_ref {
+                    Some(r) => self.stage(staged, r, Object::Array(kept))?,
+                    None => {
+                        let mut updated = dict.clone();
+                        updated.insert("Kids", Object::Array(kept));
+                        self.stage(staged, field, Object::Dictionary(updated))?;
+                    }
+                }
+                true
+            }
+        };
+        decisions.insert(field.num, keep);
+        Ok(keep)
+    }
+
+    /// Comme `resolve_current`, en tenant compte des modifications `staged`.
+    fn resolve_staged(
+        &self,
+        obj: &Object,
+        staged: &[(ObjRef, Object, Object)],
+    ) -> Result<Object, String> {
+        match obj {
+            Object::Reference(r) => self.staged(r.num, staged),
+            other => Ok(other.clone()),
+        }
+    }
+
+    /// Ajoute au formulaire de cette session les champs `fields` de
+    /// `source` (`/Fields`, `/CO`, `/DR` et `/DA` d'un `/AcroForm` source
+    /// déjà restreint aux widgets des pages copiées, voir
+    /// `acroform_for_widgets`), copiés avec `copy_map` et `rules` comme les
+    /// pages : un widget copié retrouve ainsi son champ, que `/Fields`
+    /// référence désormais (audit 2026-10-26 #25). Un formulaire est créé si
+    /// la session n'en a pas.
+    ///
+    /// Un champ de premier niveau dont le nom `/T` existe déjà est renommé
+    /// `nom_2`, `nom_3`… : deux champs de même nom complet partagent une seule
+    /// valeur, et remplir le formulaire fusionné modifierait aussi l'autre
+    /// document. Les entrées de `/DR` déjà présentes sous le même nom ne sont
+    /// pas remplacées ; `/DA` n'est repris que si la session n'en a pas.
+    fn import_form_fields(
+        &mut self,
+        source: &Document,
+        fields: &Dictionary,
+        copy_map: &mut HashMap<u32, u32>,
+        rules: &CopyRules,
+        staged: &mut Vec<(ObjRef, Object, Object)>,
+    ) -> Result<(), String> {
+        let source_list = |key: &str| {
+            fields
+                .get(key)
+                .and_then(|o| source.get(o).ok())
+                .and_then(|o| o.as_array().map(<[Object]>::to_vec))
+                .unwrap_or_default()
+        };
+        let source_fields = source_list("Fields");
+        if source_fields.is_empty() {
+            return Ok(());
+        }
+        let source_co = source_list("CO");
+
+        let (root_ref, acroform_ref, acroform) = self.acroform_slot(staged)?;
+        let mut acroform = acroform.unwrap_or_default();
+
+        let (fields_ref, mut dest_fields) = self.acroform_list(&acroform, "Fields", staged);
+        let mut names: std::collections::HashSet<String> = dest_fields
+            .iter()
+            .filter_map(|f| self.resolve_staged(f, staged).ok())
+            .filter_map(|f| {
+                f.as_dict()
+                    .and_then(|d| d.get("T"))
+                    .and_then(|t| t.as_text_string())
+            })
+            .collect();
+        for field in &source_fields {
+            let copied = copy_object_recursive(
+                source,
+                field,
+                &mut self.pending,
+                &mut self.next_num,
+                copy_map,
+                rules,
+            )?;
+            if let Some(Object::Dictionary(dict)) = copied
+                .as_reference()
+                .and_then(|r| self.pending.get_mut(&r.num))
+            {
+                if let Some(name) = dict.get("T").and_then(|t| t.as_text_string()) {
+                    let unique = (1..=names.len() + 1)
+                        .map(|k| match k {
+                            1 => name.clone(),
+                            k => format!("{name}_{k}"),
+                        })
+                        .find(|candidate| !names.contains(candidate))
+                        .unwrap_or_else(|| name.clone());
+                    if unique != name {
+                        dict.insert("T", Object::String(encode_text_string(&unique)));
+                    }
+                    names.insert(unique);
+                }
+            }
+            dest_fields.push(copied);
+        }
+        self.stage_acroform_list(staged, &mut acroform, "Fields", fields_ref, dest_fields)?;
+
+        if !source_co.is_empty() {
+            let (co_ref, mut dest_co) = self.acroform_list(&acroform, "CO", staged);
+            for entry in &source_co {
+                dest_co.push(copy_object_recursive(
+                    source,
+                    entry,
+                    &mut self.pending,
+                    &mut self.next_num,
+                    copy_map,
+                    rules,
+                )?);
+            }
+            self.stage_acroform_list(staged, &mut acroform, "CO", co_ref, dest_co)?;
+        }
+
+        if let Some(source_dr) = fields
+            .get("DR")
+            .and_then(|o| source.get(o).ok())
+            .and_then(|o| o.as_dict().cloned())
+        {
+            let mut dr = acroform
+                .get("DR")
+                .and_then(|o| self.resolve_staged(o, staged).ok())
+                .and_then(|o| o.as_dict().cloned())
+                .unwrap_or_default();
+            for (category, entries) in source_dr.iter() {
+                let Some(entries) = source.get(entries).ok().and_then(|o| o.as_dict().cloned())
+                else {
+                    continue;
+                };
+                let mut merged = dr
+                    .get(category.as_str())
+                    .and_then(|o| self.resolve_staged(o, staged).ok())
+                    .and_then(|o| o.as_dict().cloned())
+                    .unwrap_or_default();
+                for (name, value) in entries.iter() {
+                    if merged.get(name.as_str()).is_none() {
+                        let copied = copy_object_recursive(
+                            source,
+                            value,
+                            &mut self.pending,
+                            &mut self.next_num,
+                            copy_map,
+                            rules,
+                        )?;
+                        merged.insert(name.clone(), copied);
+                    }
+                }
+                dr.insert(category.clone(), Object::Dictionary(merged));
+            }
+            acroform.insert("DR", Object::Dictionary(dr));
+        }
+        if acroform.get("DA").is_none() {
+            if let Some(da) = fields.get("DA").and_then(|o| source.get(o).ok()) {
+                acroform.insert("DA", da);
+            }
+        }
+
+        self.stage_acroform(staged, root_ref, acroform_ref, acroform)
     }
 
     /// Opacité constante (`/ca`) appliquée au remplissage d'un surlignage —
@@ -753,9 +1345,7 @@ impl EditSession {
         dict.insert("AP", Object::Dictionary(ap_ref_dict));
 
         let after = Object::Dictionary(dict);
-        self.commit(EditOp {
-            modified: vec![(annot_ref.num, before, after)],
-        });
+        self.commit(EditOp::new(vec![(annot_ref, before, after)]));
         Ok(())
     }
 
@@ -778,9 +1368,7 @@ impl EditSession {
                 let mut items = before.as_array().map(|a| a.to_vec()).unwrap_or_default();
                 items.push(Object::Reference(new_annot));
                 let after = Object::Array(items);
-                self.commit(EditOp {
-                    modified: vec![(annots_ref.num, before, after)],
-                });
+                self.commit(EditOp::new(vec![(annots_ref, before, after)]));
             }
             Some(Object::Array(items)) => {
                 let before_page = Object::Dictionary(page_dict.clone());
@@ -788,17 +1376,13 @@ impl EditSession {
                 items.push(Object::Reference(new_annot));
                 page_dict.insert("Annots", Object::Array(items));
                 let after_page = Object::Dictionary(page_dict);
-                self.commit(EditOp {
-                    modified: vec![(page_ref.num, before_page, after_page)],
-                });
+                self.commit(EditOp::new(vec![(page_ref, before_page, after_page)]));
             }
             _ => {
                 let before_page = Object::Dictionary(page_dict.clone());
                 page_dict.insert("Annots", Object::Array(vec![Object::Reference(new_annot)]));
                 let after_page = Object::Dictionary(page_dict);
-                self.commit(EditOp {
-                    modified: vec![(page_ref.num, before_page, after_page)],
-                });
+                self.commit(EditOp::new(vec![(page_ref, before_page, after_page)]));
             }
         }
         Ok(())
@@ -835,21 +1419,23 @@ impl EditSession {
         font_size: f64,
         text_color: (f32, f32, f32),
         background: Option<(f32, f32, f32)>,
-    ) -> String {
-        let mut content = String::new();
+    ) -> Vec<u8> {
+        let mut content = Vec::new();
         if let Some((r, g, b)) = background {
-            content.push_str(&format!(
-                "{r:.3} {g:.3} {b:.3} rg 0 0 {width:.3} {height:.3} re f\n"
-            ));
+            content.extend_from_slice(
+                format!("{r:.3} {g:.3} {b:.3} rg 0 0 {width:.3} {height:.3} re f\n").as_bytes(),
+            );
         }
         let baseline_y = (height - font_size).max(1.0) / 2.0 + font_size * 0.2;
-        content.push_str(&format!(
-            "q\nBT\n/Helv {font_size:.2} Tf\n{:.3} {:.3} {:.3} rg\n2 {baseline_y:.2} Td\n({}) Tj\nET\nQ",
-            text_color.0,
-            text_color.1,
-            text_color.2,
-            escape_pdf_literal(text)
-        ));
+        content.extend_from_slice(
+            format!(
+                "q\nBT\n/Helv {font_size:.2} Tf\n{:.3} {:.3} {:.3} rg\n2 {baseline_y:.2} Td\n(",
+                text_color.0, text_color.1, text_color.2,
+            )
+            .as_bytes(),
+        );
+        content.extend_from_slice(&winansi_literal(text));
+        content.extend_from_slice(b") Tj\nET\nQ");
         content
     }
 
@@ -942,7 +1528,7 @@ impl EditSession {
         ap_dict.insert("Resources", Object::Dictionary(resources));
         let ap_stream = Object::Stream(Stream {
             dict: ap_dict,
-            raw_data: content.into_bytes(),
+            raw_data: content,
         });
         self.pending.insert(ap_num, ap_stream);
 
@@ -959,7 +1545,7 @@ impl EditSession {
                 Object::Real(y1),
             ]),
         );
-        annot_dict.insert("Contents", Object::String(text.as_bytes().to_vec()));
+        annot_dict.insert("Contents", Object::String(encode_text_string(text)));
         annot_dict.insert(
             "DA",
             Object::String(format!("/Helv {font_size:.2} Tf 0 g").into_bytes()),
@@ -1052,7 +1638,7 @@ impl EditSession {
         // Tout regroupé dans un seul `EditOp` (voir sa doc) pour qu'un
         // `undo` restaure le flux de contenu, `/Annots` et les champs de
         // formulaire touchés en un seul bloc.
-        let mut modified: Vec<(u32, Object, Object)> = Vec::new();
+        let mut modified: Vec<(ObjRef, Object, Object)> = Vec::new();
 
         // Audit 2026-10-26 #5 : la vignette de page (`/Thumb`) est une image
         // pré-rendue de la page entière, zone caviardée comprise.
@@ -1097,7 +1683,7 @@ impl EditSession {
             match page_dict.get("Annots").cloned() {
                 Some(Object::Reference(annots_ref)) => {
                     let before_annots = self.current(annots_ref.num)?;
-                    modified.push((annots_ref.num, before_annots, new_annots));
+                    modified.push((annots_ref, before_annots, new_annots));
                 }
                 _ => {
                     page_dict.insert("Annots", new_annots);
@@ -1108,7 +1694,7 @@ impl EditSession {
             // `/Parent` : retirer aussi la référence au widget dans
             // `/Kids` du champ, sinon un lecteur remonterait encore au
             // widget disparu (et à sa valeur `/V`) depuis le champ.
-            let mut field_before: HashMap<u32, Object> = HashMap::new();
+            let mut field_before: HashMap<u32, (ObjRef, Object)> = HashMap::new();
             let mut field_after: HashMap<u32, Object> = HashMap::new();
             for r in &removed_annot_refs {
                 let obj = self.current(r.num)?;
@@ -1123,7 +1709,7 @@ impl EditSession {
                     .unwrap_or(self.current(parent_ref.num)?);
                 field_before
                     .entry(parent_ref.num)
-                    .or_insert_with(|| current_field.clone());
+                    .or_insert_with(|| (parent_ref, current_field.clone()));
                 let Some(field_dict) = current_field.as_dict() else {
                     continue;
                 };
@@ -1138,13 +1724,13 @@ impl EditSession {
                 field_after.insert(parent_ref.num, Object::Dictionary(updated_field_dict));
             }
             for (field_num, after) in field_after {
-                let before = field_before.remove(&field_num).unwrap();
-                modified.push((field_num, before, after));
+                let (field_ref, before) = field_before.remove(&field_num).unwrap();
+                modified.push((field_ref, before, after));
             }
         }
 
-        modified.push((page_ref.num, before_page, Object::Dictionary(page_dict)));
-        self.commit(EditOp { modified });
+        modified.push((page_ref, before_page, Object::Dictionary(page_dict)));
+        self.commit(EditOp::new(modified));
         Ok(())
     }
 
@@ -1200,17 +1786,17 @@ impl EditSession {
         match page_dict.get("Annots").cloned() {
             Some(Object::Reference(annots_ref)) => {
                 let before = self.current(annots_ref.num)?;
-                self.commit(EditOp {
-                    modified: vec![(annots_ref.num, before, new_array)],
-                });
+                self.commit(EditOp::new(vec![(annots_ref, before, new_array)]));
             }
             _ => {
                 let before_page = Object::Dictionary(page_dict.clone());
                 let mut updated = page_dict;
                 updated.insert("Annots", new_array);
-                self.commit(EditOp {
-                    modified: vec![(page_ref.num, before_page, Object::Dictionary(updated))],
-                });
+                self.commit(EditOp::new(vec![(
+                    page_ref,
+                    before_page,
+                    Object::Dictionary(updated),
+                )]));
             }
         }
         Ok(())
@@ -1272,14 +1858,22 @@ impl EditSession {
             ]),
         );
 
+        // Audit 2026-10-26 #21 : `chunks(2)` puis `pair[1]` paniquait sur un
+        // `/QuadPoints` de longueur impaire (PDF tiers mal formé). Paires
+        // exactes désormais, et seuls les
+        // quadrilatères complets (8 nombres) sont repris ; sans aucun, la clé
+        // est retirée et le lecteur se rabat sur `/Rect`.
         if let Some(Object::Array(quad)) = dict.get("QuadPoints").cloned() {
             let (ox0, oy0, ox1, oy1) = (old_rect[0], old_rect[1], old_rect[2], old_rect[3]);
             let (ow, oh) = ((ox1 - ox0).max(1e-6), (oy1 - oy0).max(1e-6));
-            let rescaled: Vec<Object> = quad
-                .chunks(2)
-                .flat_map(|pair| {
-                    let px = num(&pair[0]);
-                    let py = num(&pair[1]);
+            let complete = quad.len() - quad.len() % 8;
+            let rescaled: Vec<Object> = quad[..complete]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .flat_map(|[x, y]| {
+                    let px = num(x);
+                    let py = num(y);
                     let fx = (px - ox0) / ow;
                     let fy = (py - oy0) / oh;
                     [
@@ -1288,13 +1882,15 @@ impl EditSession {
                     ]
                 })
                 .collect();
-            dict.insert("QuadPoints", Object::Array(rescaled));
+            if rescaled.is_empty() {
+                dict.remove("QuadPoints");
+            } else {
+                dict.insert("QuadPoints", Object::Array(rescaled));
+            }
         }
 
         let after = Object::Dictionary(dict);
-        self.commit(EditOp {
-            modified: vec![(annot_ref.num, before, after)],
-        });
+        self.commit(EditOp::new(vec![(annot_ref, before, after)]));
         Ok(())
     }
 
@@ -1306,21 +1902,8 @@ impl EditSession {
     /// valeur courante via `current` (pas `doc.resolve`) pour refléter un
     /// `set_form_field_value` déjà en attente dans cette session.
     pub fn form_fields(&self) -> Result<Vec<FormFieldInfo>, String> {
-        let root = self.doc.root().map_err(|e| e.to_string())?;
-        let Some(acroform_obj) = root.get("AcroForm") else {
-            return Ok(Vec::new());
-        };
-        let acroform = self.doc.get(acroform_obj).map_err(|e| e.to_string())?;
-        let Some(acroform_dict) = acroform.as_dict() else {
-            return Ok(Vec::new());
-        };
-        let Some(fields_obj) = acroform_dict.get("Fields") else {
-            return Ok(Vec::new());
-        };
-        let fields = self.doc.get(fields_obj).map_err(|e| e.to_string())?;
-        let Some(field_refs) = fields.as_array() else {
-            return Ok(Vec::new());
-        };
+        let fields = self.current_top_level_fields()?;
+        let field_refs = &fields[..];
 
         let mut out = Vec::new();
         for field_obj in field_refs {
@@ -1368,32 +1951,16 @@ impl EditSession {
     /// (correspondance directe, un seul niveau — voir la doc de module) et
     /// renvoie sa référence d'objet.
     fn find_form_field(&self, field_name: &str) -> Result<ObjRef, String> {
-        let root = self.doc.root().map_err(|e| e.to_string())?;
-        let acroform_obj = root
-            .get("AcroForm")
-            .ok_or_else(|| "document has no /AcroForm".to_string())?;
-        let acroform = self.doc.get(acroform_obj).map_err(|e| e.to_string())?;
-        let acroform_dict = acroform
-            .as_dict()
-            .ok_or_else(|| "/AcroForm is not a dictionary".to_string())?;
-        let fields_obj = acroform_dict
-            .get("Fields")
-            .ok_or_else(|| "/AcroForm has no /Fields".to_string())?;
-        let fields = self.doc.get(fields_obj).map_err(|e| e.to_string())?;
-        let field_refs = fields
-            .as_array()
-            .ok_or_else(|| "/Fields is not an array".to_string())?;
-
-        for field_obj in field_refs {
+        for field_obj in self.current_top_level_fields()? {
             let Object::Reference(r) = field_obj else {
                 continue;
             };
-            let resolved = self.doc.resolve(*r).map_err(|e| e.to_string())?;
+            let resolved = self.current(r.num)?;
             let Some(dict) = resolved.as_dict() else {
                 continue;
             };
             if dict.get("T").and_then(|o| o.as_text_string()) == Some(field_name.to_string()) {
-                return Ok(*r);
+                return Ok(r);
             }
         }
         Err(format!("no form field named '{field_name}'"))
@@ -1413,12 +1980,10 @@ impl EditSession {
             .ok_or_else(|| "form field object is not a dictionary".to_string())?;
 
         self.set_single_line_text_appearance(&mut field_dict, value)?;
-        field_dict.insert("V", Object::String(value.as_bytes().to_vec()));
+        field_dict.insert("V", Object::String(encode_text_string(value)));
 
         let after = Object::Dictionary(field_dict);
-        self.commit(EditOp {
-            modified: vec![(field_ref.num, before, after)],
-        });
+        self.commit(EditOp::new(vec![(field_ref, before, after)]));
         Ok(())
     }
 
@@ -1449,10 +2014,11 @@ impl EditSession {
         let font_ref = self.alloc_helvetica_font();
         let ap_num = self.alloc_num();
         let baseline_y = (height - font_size).max(1.0) / 2.0 + font_size * 0.2;
-        let ap_content = format!(
-            "/Tx BMC\nq\nBT\n/Helv {font_size:.2} Tf\n0 0 0 rg\n2 {baseline_y:.2} Td\n({}) Tj\nET\nQ\nEMC",
-            escape_pdf_literal(text)
-        );
+        let mut ap_content =
+            format!("/Tx BMC\nq\nBT\n/Helv {font_size:.2} Tf\n0 0 0 rg\n2 {baseline_y:.2} Td\n(")
+                .into_bytes();
+        ap_content.extend_from_slice(&winansi_literal(text));
+        ap_content.extend_from_slice(b") Tj\nET\nQ\nEMC");
         let mut font_res = Dictionary::new();
         font_res.insert("Helv", Object::Reference(font_ref));
         let mut resources = Dictionary::new();
@@ -1473,7 +2039,7 @@ impl EditSession {
         ap_dict.insert("Resources", Object::Dictionary(resources));
         let ap_stream = Object::Stream(Stream {
             dict: ap_dict,
-            raw_data: ap_content.into_bytes(),
+            raw_data: ap_content,
         });
         self.pending.insert(ap_num, ap_stream);
 
@@ -1494,21 +2060,8 @@ impl EditSession {
     /// `acroform_choice.pdf`. **Exclut les champs `MultiSelect`** (`Ff` bit
     /// 22) : une sélection unique par indice n'a pas de sens pour eux.
     pub fn choice_fields(&self) -> Result<Vec<ChoiceFieldInfo>, String> {
-        let root = self.doc.root().map_err(|e| e.to_string())?;
-        let Some(acroform_obj) = root.get("AcroForm") else {
-            return Ok(Vec::new());
-        };
-        let acroform = self.doc.get(acroform_obj).map_err(|e| e.to_string())?;
-        let Some(acroform_dict) = acroform.as_dict() else {
-            return Ok(Vec::new());
-        };
-        let Some(fields_obj) = acroform_dict.get("Fields") else {
-            return Ok(Vec::new());
-        };
-        let fields = self.doc.get(fields_obj).map_err(|e| e.to_string())?;
-        let Some(field_refs) = fields.as_array() else {
-            return Ok(Vec::new());
-        };
+        let fields = self.current_top_level_fields()?;
+        let field_refs = &fields[..];
 
         const MULTISELECT_FLAG: i64 = 1 << 21; // Bit 22, ISO 32000-1 tableau 228.
         let mut out = Vec::new();
@@ -1595,27 +2148,30 @@ impl EditSession {
             .get("Opt")
             .and_then(|o| o.as_array())
             .ok_or_else(|| format!("field '{field_name}' has no /Opt"))?;
-        let label = opt
+        // `/V` reprend tels quels les octets de l'option (audit 2026-10-26
+        // #22) : réencoder le libellé décodé changerait la valeur dès qu'elle
+        // n'est pas en ASCII, et le lecteur ne la retrouverait plus dans
+        // `/Opt`.
+        let value = opt
             .get(option_index)
             .and_then(|entry| match entry {
-                Object::String(_) => entry.as_text_string().map(|s| s.to_string()),
+                Object::String(_) => Some(entry.clone()),
                 Object::Array(pair) => pair
                     .first()
-                    .and_then(|o| o.as_text_string())
-                    .map(|s| s.to_string()),
+                    .filter(|o| matches!(o, Object::String(_)))
+                    .cloned(),
                 _ => None,
             })
             .ok_or_else(|| {
                 format!("option index {option_index} out of bounds for '{field_name}'")
             })?;
+        let label = value.as_text_string().unwrap_or_default();
 
         self.set_single_line_text_appearance(&mut field_dict, &label)?;
-        field_dict.insert("V", Object::String(label.into_bytes()));
+        field_dict.insert("V", value);
 
         let after = Object::Dictionary(field_dict);
-        self.commit(EditOp {
-            modified: vec![(field_ref.num, before, after)],
-        });
+        self.commit(EditOp::new(vec![(field_ref, before, after)]));
         Ok(())
     }
 
@@ -1632,21 +2188,8 @@ impl EditSession {
     /// champ est alors ignoré par `checkbox_fields` (voir le filtre
     /// ci-dessous).
     pub fn checkbox_fields(&self) -> Result<Vec<CheckboxFieldInfo>, String> {
-        let root = self.doc.root().map_err(|e| e.to_string())?;
-        let Some(acroform_obj) = root.get("AcroForm") else {
-            return Ok(Vec::new());
-        };
-        let acroform = self.doc.get(acroform_obj).map_err(|e| e.to_string())?;
-        let Some(acroform_dict) = acroform.as_dict() else {
-            return Ok(Vec::new());
-        };
-        let Some(fields_obj) = acroform_dict.get("Fields") else {
-            return Ok(Vec::new());
-        };
-        let fields = self.doc.get(fields_obj).map_err(|e| e.to_string())?;
-        let Some(field_refs) = fields.as_array() else {
-            return Ok(Vec::new());
-        };
+        let fields = self.current_top_level_fields()?;
+        let field_refs = &fields[..];
 
         let mut out = Vec::new();
         for field_obj in field_refs {
@@ -1753,9 +2296,7 @@ impl EditSession {
         field_dict.insert("V", state);
 
         let after = Object::Dictionary(field_dict);
-        self.commit(EditOp {
-            modified: vec![(field_ref.num, before, after)],
-        });
+        self.commit(EditOp::new(vec![(field_ref, before, after)]));
         Ok(())
     }
 
@@ -1770,21 +2311,8 @@ impl EditSession {
     /// [redondant en théorie dans un PDF bien formé, mais lire `/AS` évite
     /// de dépendre de la cohérence entre les deux].
     pub fn radio_groups(&self) -> Result<Vec<RadioGroupInfo>, String> {
-        let root = self.doc.root().map_err(|e| e.to_string())?;
-        let Some(acroform_obj) = root.get("AcroForm") else {
-            return Ok(Vec::new());
-        };
-        let acroform = self.doc.get(acroform_obj).map_err(|e| e.to_string())?;
-        let Some(acroform_dict) = acroform.as_dict() else {
-            return Ok(Vec::new());
-        };
-        let Some(fields_obj) = acroform_dict.get("Fields") else {
-            return Ok(Vec::new());
-        };
-        let fields = self.doc.get(fields_obj).map_err(|e| e.to_string())?;
-        let Some(field_refs) = fields.as_array() else {
-            return Ok(Vec::new());
-        };
+        let fields = self.current_top_level_fields()?;
+        let field_refs = &fields[..];
 
         const RADIO_FLAG: i64 = 1 << 15; // Bit 16, ISO 32000-1 tableau 226.
         let mut out = Vec::new();
@@ -1903,16 +2431,16 @@ impl EditSession {
                 Object::Name("Off".to_string())
             };
             kid_dict.insert("AS", as_state);
-            modified.push((kid_ref.num, kid_before, Object::Dictionary(kid_dict)));
+            modified.push((*kid_ref, kid_before, Object::Dictionary(kid_dict)));
         }
         let chosen_on_state = chosen_on_state.ok_or_else(|| {
             format!("option index {option_index} out of bounds for '{field_name}'")
         })?;
 
         field_dict.insert("V", Object::Name(chosen_on_state));
-        modified.push((field_ref.num, field_before, Object::Dictionary(field_dict)));
+        modified.push((field_ref, field_before, Object::Dictionary(field_dict)));
 
-        self.commit(EditOp { modified });
+        self.commit(EditOp::new(modified));
         Ok(())
     }
 
@@ -1935,7 +2463,7 @@ impl EditSession {
     /// inclue dans son propre `EditOp` — un `undo` de cette première
     /// opération doit aussi annuler l'aplatissement, pas seulement son
     /// propre effet.
-    fn ensure_flat_page_tree(&mut self) -> Result<Vec<(u32, Object, Object)>, String> {
+    fn ensure_flat_page_tree(&mut self) -> Result<Vec<(ObjRef, Object, Object)>, String> {
         if self.page_tree.is_some() {
             return Ok(Vec::new());
         }
@@ -1972,8 +2500,18 @@ impl EditSession {
             if dict.get("Resources").is_none() {
                 dict.insert("Resources", Object::Dictionary(page.resources.clone()));
             }
+            // Lu sur le dictionnaire d'avant : `/Parent` y désigne encore
+            // l'arbre d'origine.
+            if dict.get("CropBox").is_none() {
+                let original = before.as_dict().cloned().unwrap_or_default();
+                if let Some(crop_box) =
+                    inherited_attribute(&original, "CropBox", |o| self.resolve_current(o).ok())
+                {
+                    dict.insert("CropBox", crop_box);
+                }
+            }
             let after = Object::Dictionary(dict);
-            modified.push((page_ref.num, before, after));
+            modified.push((page_ref, before, after));
             order.push(page_ref);
         }
 
@@ -1990,7 +2528,7 @@ impl EditSession {
             .ok_or_else(|| "/Root is not a dictionary".to_string())?;
         root_dict.insert("Pages", Object::Reference(pages_node_ref));
         let after_root = Object::Dictionary(root_dict);
-        modified.push((root_ref.num, before_root, after_root));
+        modified.push((root_ref, before_root, after_root));
 
         let mut pages_dict = Dictionary::new();
         pages_dict.insert("Type", Object::Name("Pages".to_string()));
@@ -2019,7 +2557,7 @@ impl EditSession {
     fn update_page_order(
         &mut self,
         new_order: Vec<ObjRef>,
-        modified: &mut Vec<(u32, Object, Object)>,
+        modified: &mut Vec<(ObjRef, Object, Object)>,
     ) -> Result<(), String> {
         let pages_node_ref = self.page_tree.as_ref().unwrap().pages_node_ref;
         let before = self.current(pages_node_ref.num)?;
@@ -2032,8 +2570,23 @@ impl EditSession {
             Object::Array(new_order.iter().map(|&r| Object::Reference(r)).collect()),
         );
         dict.insert("Count", Object::Integer(new_order.len() as i64));
-        modified.push((pages_node_ref.num, before, Object::Dictionary(dict)));
+        modified.push((pages_node_ref, before, Object::Dictionary(dict)));
         self.page_tree.as_mut().unwrap().order = new_order;
+        Ok(())
+    }
+
+    /// Refuse un indice de page hors de l'ordre courant **avant** toute
+    /// modification. `ensure_flat_page_tree` active l'arbre aplati sans
+    /// encore toucher au catalogue (son `EditOp` n'est validé qu'avec celui de
+    /// l'opération) : une opération qui échouait ensuite sur son indice
+    /// laissait l'arbre aplati actif mais orphelin, et les opérations de page
+    /// suivantes ne réécrivaient plus `/Root /Pages` (perdues à la
+    /// sauvegarde).
+    fn check_page_index(&self, index: usize) -> Result<(), String> {
+        let count = self.page_count()?;
+        if index >= count {
+            return Err(format!("page index {index} out of bounds (0..{count})"));
+        }
         Ok(())
     }
 
@@ -2084,7 +2637,7 @@ impl EditSession {
         new_order.insert(at_index, page_ref);
         self.update_page_order(new_order, &mut modified)?;
 
-        self.commit(EditOp { modified });
+        self.commit(EditOp::new(modified));
         Ok(())
     }
 
@@ -2167,7 +2720,7 @@ impl EditSession {
         new_order.insert(at_index, page_ref);
         self.update_page_order(new_order, &mut modified)?;
 
-        self.commit(EditOp { modified });
+        self.commit(EditOp::new(modified));
         Ok(())
     }
 
@@ -2175,6 +2728,7 @@ impl EditSession {
     /// lui-même et son contenu restent alloués, orphelins, voir la doc de
     /// module sur le garbage collection).
     pub fn delete_page(&mut self, index: usize) -> Result<(), String> {
+        self.check_page_index(index)?;
         let mut modified = self.ensure_flat_page_tree()?;
         let mut new_order = self.page_tree.as_ref().unwrap().order.clone();
         if index >= new_order.len() {
@@ -2183,15 +2737,23 @@ impl EditSession {
                 new_order.len()
             ));
         }
-        new_order.remove(index);
+        let deleted = new_order.remove(index);
+        // Une même page peut figurer deux fois dans l'ordre (la même page
+        // source insérée deux fois) : ses références ne pendent alors pas.
+        let still_present = new_order.contains(&deleted);
         self.update_page_order(new_order, &mut modified)?;
-        self.commit(EditOp { modified });
+        if !still_present {
+            self.prune_references_to_page(deleted, &mut modified)?;
+        }
+        self.commit(EditOp::new(modified));
         Ok(())
     }
 
     /// Déplace la page `from` à la position `to` (les autres pages se
     /// décalent en conséquence, comme `Vec::insert` après un `remove`).
     pub fn move_page(&mut self, from: usize, to: usize) -> Result<(), String> {
+        self.check_page_index(from)?;
+        self.check_page_index(to)?;
         let mut modified = self.ensure_flat_page_tree()?;
         let mut new_order = self.page_tree.as_ref().unwrap().order.clone();
         if from >= new_order.len() || to >= new_order.len() {
@@ -2200,13 +2762,14 @@ impl EditSession {
         let page_ref = new_order.remove(from);
         new_order.insert(to, page_ref);
         self.update_page_order(new_order, &mut modified)?;
-        self.commit(EditOp { modified });
+        self.commit(EditOp::new(modified));
         Ok(())
     }
 
     /// Ajoute `delta` degrés (multiple de 90 attendu, mais pas vérifié) à
     /// `/Rotate` de la page `index`, normalisé dans `[0, 360)`.
     pub fn rotate_page(&mut self, index: usize, delta: i32) -> Result<(), String> {
+        self.check_page_index(index)?;
         let mut modified = self.ensure_flat_page_tree()?;
         let page_ref = *self
             .page_tree
@@ -2223,8 +2786,8 @@ impl EditSession {
         let current_rotate = dict.get("Rotate").and_then(|o| o.as_int()).unwrap_or(0);
         let new_rotate = (current_rotate + delta as i64).rem_euclid(360);
         dict.insert("Rotate", Object::Integer(new_rotate));
-        modified.push((page_ref.num, before, Object::Dictionary(dict)));
-        self.commit(EditOp { modified });
+        modified.push((page_ref, before, Object::Dictionary(dict)));
+        self.commit(EditOp::new(modified));
         Ok(())
     }
 
@@ -2241,9 +2804,12 @@ impl EditSession {
         source_indices: &[usize],
         at_index: usize,
     ) -> Result<(), String> {
+        let source_pages = source.pages().map_err(|e| e.to_string())?;
+        if let Some(&bad) = source_indices.iter().find(|&&i| i >= source_pages.len()) {
+            return Err(format!("source page index {bad} out of bounds"));
+        }
         let mut modified = self.ensure_flat_page_tree()?;
         let pages_node_ref = self.page_tree.as_ref().unwrap().pages_node_ref;
-        let source_pages = source.pages().map_err(|e| e.to_string())?;
 
         // Pages sources non insérées : `null` (audit 2026-10-26 #8). Le
         // formulaire source n'est pas fusionné, d'où l'élagage du `/Parent`
@@ -2257,7 +2823,34 @@ impl EditSession {
                 inserted.insert(r.num);
             }
         }
-        let rules = CopyRules::keeping_pages(&source_pages, &inserted, true);
+        let mut rules = CopyRules::keeping_pages(&source_pages, &inserted, true);
+
+        // Formulaire source restreint aux widgets des pages insérées (audit
+        // 2026-10-26 #25) : ces widgets gardent leur `/Parent`, dont la liste
+        // `/Kids` est elle-même restreinte, et leurs champs rejoignent
+        // `/Fields` (`import_form_fields`). Ils le perdaient tous, et aucun
+        // champ n'était ajouté : le formulaire fusionné était inerte.
+        let source_form = source
+            .root()
+            .ok()
+            .and_then(|root| root.get("AcroForm").cloned())
+            .and_then(|o| source.get(&o).ok())
+            .and_then(|o| o.as_dict().cloned());
+        let mut form_to_import = None;
+        if let Some(acroform) = source_form {
+            let widgets = annotation_refs_on_pages(
+                source,
+                source_indices.iter().filter_map(|&i| source_pages.get(i)),
+            )?;
+            let (filtered, overrides, decisions) =
+                acroform_for_widgets(source, &acroform, &widgets);
+            rules.overrides.extend(overrides);
+            rules.keep_parent_for = widgets
+                .into_iter()
+                .filter(|num| decisions.get(num) == Some(&true))
+                .collect();
+            form_to_import = Some(filtered);
+        }
 
         let mut copy_map = std::collections::HashMap::new();
         let mut new_refs = Vec::with_capacity(source_indices.len());
@@ -2274,7 +2867,10 @@ impl EditSession {
             new_order.insert(at_index + offset, r);
         }
         self.update_page_order(new_order, &mut modified)?;
-        self.commit(EditOp { modified });
+        if let Some(fields) = form_to_import {
+            self.import_form_fields(source, &fields, &mut copy_map, &rules, &mut modified)?;
+        }
+        self.commit(EditOp::new(modified));
         Ok(())
     }
 
@@ -2325,6 +2921,13 @@ impl EditSession {
             .as_dict()
             .cloned()
             .ok_or_else(|| "copied page is not a dictionary".to_string())?;
+        if dict.get("CropBox").is_none() {
+            if let Some(crop_box) =
+                inherited_attribute(raw_page_dict, "CropBox", |o| source.get(o).ok())
+            {
+                dict.insert("CropBox", crop_box);
+            }
+        }
 
         dict.insert("Type", Object::Name("Page".to_string()));
         dict.insert("Parent", Object::Reference(pages_node_ref));
@@ -2421,12 +3024,55 @@ impl EditSession {
         let objects: Vec<(ObjRef, Object)> = self
             .pending
             .iter()
-            .map(|(&num, obj)| (ObjRef::new(num, 0), obj.clone()))
+            .map(|(&num, obj)| {
+                let gen = self.generations.get(&num).copied().unwrap_or(0);
+                (ObjRef::new(num, gen), obj.clone())
+            })
             .collect();
         self.doc
             .save_incremental(&objects)
             .map_err(|e| e.to_string())
     }
+}
+
+/// Profondeur maximale de la chaîne `/Parent` remontée par
+/// `inherited_attribute` : un arbre de pages réel en a quelques niveaux.
+const MAX_PAGE_TREE_DEPTH: usize = 64;
+
+/// Valeur de l'attribut héritable `key` (ISO 32000-1 §7.7.3.4) que
+/// `page_dict`, qui ne le porte pas lui-même, reçoit du premier de ses
+/// ancêtres `/Parent` qui le définit — valeur résolue par `resolve`, qui
+/// suit une référence et renvoie toute autre valeur telle quelle.
+///
+/// Audit 2026-10-26 #23 : `/MediaBox`, `/Rotate` et `/Resources` étaient
+/// recopiés sur la page quand son `/Parent` change (aplatissement de l'arbre,
+/// fusion, extraction, export), pas `/CropBox`. Une page qui héritait sa zone
+/// de recadrage s'affichait alors en entier, traits de coupe compris. La
+/// remontée est bornée (`MAX_PAGE_TREE_DEPTH`), ce qui arrête aussi un cycle.
+/// Seul un tableau de nombres est retenu : toute autre valeur est invalide
+/// pour les boîtes, seul usage de cette fonction, et la valeur peut ainsi
+/// être recopiée telle quelle dans un autre document.
+fn inherited_attribute(
+    page_dict: &Dictionary,
+    key: &str,
+    resolve: impl Fn(&Object) -> Option<Object>,
+) -> Option<Object> {
+    let mut parent = page_dict.get("Parent").cloned();
+    for _ in 0..MAX_PAGE_TREE_DEPTH {
+        let node = resolve(parent.as_ref()?)?;
+        let node = node.as_dict()?;
+        if let Some(value) = node.get(key) {
+            return resolve(value).filter(|v| {
+                v.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .all(|n| matches!(n, Object::Integer(_) | Object::Real(_)))
+                })
+            });
+        }
+        parent = node.get("Parent").cloned();
+    }
+    None
 }
 
 /// Retire du dictionnaire de page brut résolu (`Document::resolve`, avant
@@ -2454,21 +3100,93 @@ fn num(o: &Object) -> f64 {
     }
 }
 
-/// Échappe `\`, `(` et `)` pour la syntaxe de chaîne littérale d'un flux de
-/// contenu (`(...)` Tj) — ISO 32000-1 §7.3.4.2. Ne gère que l'ASCII/Latin-1
-/// (suffisant pour `WinAnsiEncoding`, la police utilisée par les apparences
-/// générées ici) ; les caractères hors de cette plage sont remplacés par
-/// `?` plutôt que de produire un flux invalide.
-fn escape_pdf_literal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+/// Corps (sans les parenthèses) de la chaîne littérale qui dessine `text`
+/// avec la police `/Helv` des apparences générées ici, déclarée en
+/// `WinAnsiEncoding` (voir `alloc_helvetica_font`) — ISO 32000-1 §7.3.4.2
+/// et annexe D.2.
+///
+/// Audit 2026-10-26 #22 : le texte était recopié en UTF-8 (« été » devenait
+/// les octets `C3 A9 74 C3 A9`), que tout lecteur, notre rendu compris,
+/// affiche « Ã©tÃ© » à travers WinAnsi. Chaque caractère est désormais
+/// converti en son code WinAnsi (cp1252) ; un caractère absent de cette
+/// table devient `?`. `\`, `(` et `)` sont échappés, et les octets de
+/// contrôle écrits en octal pour qu'aucun saut de ligne ne soit normalisé
+/// par un lecteur.
+fn winansi_literal(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
     for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            c if (c as u32) < 256 => out.push(c),
-            _ => out.push('?'),
+        let byte = winansi_byte(c).unwrap_or(b'?');
+        match byte {
+            b'\\' | b'(' | b')' => {
+                out.push(b'\\');
+                out.push(byte);
+            }
+            0x00..=0x1F | 0x7F => out.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+            _ => out.push(byte),
         }
+    }
+    out
+}
+
+/// Code WinAnsi (cp1252, ISO 32000-1 annexe D.2) de `c`, s'il en a un.
+fn winansi_byte(c: char) -> Option<u8> {
+    let code = c as u32;
+    match code {
+        0x00..=0x7F | 0xA0..=0xFF => Some(code as u8),
+        _ => {
+            // Plage 0x80-0x9F : les caractères que cp1252 y place à la place
+            // des contrôles C1 de Latin-1.
+            const HIGH: [(char, u8); 27] = [
+                ('€', 0x80),
+                ('‚', 0x82),
+                ('ƒ', 0x83),
+                ('„', 0x84),
+                ('…', 0x85),
+                ('†', 0x86),
+                ('‡', 0x87),
+                ('ˆ', 0x88),
+                ('‰', 0x89),
+                ('Š', 0x8A),
+                ('‹', 0x8B),
+                ('Œ', 0x8C),
+                ('Ž', 0x8E),
+                ('‘', 0x91),
+                ('’', 0x92),
+                ('“', 0x93),
+                ('”', 0x94),
+                ('•', 0x95),
+                ('–', 0x96),
+                ('—', 0x97),
+                ('˜', 0x98),
+                ('™', 0x99),
+                ('š', 0x9A),
+                ('›', 0x9B),
+                ('œ', 0x9C),
+                ('ž', 0x9E),
+                ('Ÿ', 0x9F),
+            ];
+            HIGH.iter().find(|&&(ch, _)| ch == c).map(|&(_, b)| b)
+        }
+    }
+}
+
+/// Encode `text` en chaîne de texte PDF (ISO 32000-1 §7.9.2.2), pour
+/// `/Contents`, `/V` et toute autre entrée lue comme du texte par un lecteur.
+///
+/// Audit 2026-10-26 #22 : ces entrées recevaient les octets UTF-8 bruts, que
+/// les lecteurs décodent en PDFDocEncoding (« été » → « Ã©tÃ© »). Un texte
+/// entièrement ASCII est écrit tel quel (PDFDocEncoding et ASCII coïncident
+/// sur cette plage) ; tout autre texte l'est en UTF-16BE précédé du BOM
+/// `FE FF`. Les caractères Latin-1 ne sont pas écrits en PDFDocEncoding :
+/// `pdf_core::Object::as_text_string` lit une chaîne sans BOM comme de
+/// l'UTF-8, si bien que la valeur relue par ce moteur serait altérée.
+fn encode_text_string(text: &str) -> Vec<u8> {
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = vec![0xFE, 0xFF];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
     }
     out
 }
@@ -2506,7 +3224,7 @@ fn copy_object_recursive(
     rules: &CopyRules,
 ) -> Result<Object, String> {
     let mut queue: Vec<(ObjRef, u32)> = Vec::new();
-    let out = copy_object_shallow(obj, next_num, copy_map, &mut queue, rules)?;
+    let out = copy_object_shallow(obj, None, next_num, copy_map, &mut queue, rules)?;
     while let Some((old_ref, new_num)) = queue.pop() {
         let resolved = match rules.overrides.get(&old_ref.num) {
             Some(replacement) => replacement.clone(),
@@ -2518,7 +3236,14 @@ fn copy_object_recursive(
         let copied = if is_page_tree_node(&resolved, "Pages") {
             Object::Null
         } else {
-            copy_object_shallow(&resolved, next_num, copy_map, &mut queue, rules)?
+            copy_object_shallow(
+                &resolved,
+                Some(old_ref.num),
+                next_num,
+                copy_map,
+                &mut queue,
+                rules,
+            )?
         };
         pending.insert(new_num, copied);
     }
@@ -2542,6 +3267,10 @@ struct CopyRules {
     /// copiées : le formulaire conservé y perdrait le lien de ses widgets
     /// vers leurs champs.
     skip_annotation_parent: bool,
+    /// Objets sources dont le `/Parent` est suivi malgré
+    /// `skip_annotation_parent` : les widgets d'un champ que la copie reprend
+    /// (fusion de pages, audit 2026-10-26 #25).
+    keep_parent_for: std::collections::HashSet<u32>,
 }
 
 impl CopyRules {
@@ -2561,6 +3290,7 @@ impl CopyRules {
         Self {
             overrides,
             skip_annotation_parent,
+            keep_parent_for: std::collections::HashSet::new(),
         }
     }
 }
@@ -2575,9 +3305,12 @@ fn is_page_tree_node(obj: &Object, type_name: &str) -> bool {
 
 /// Copie `obj` sans suivre ses références : chacune est renumérotée (ou
 /// retrouvée dans `copy_map`) et, si elle est nouvelle, ajoutée à `queue`
-/// pour que `copy_object_recursive` la copie à son tour.
+/// pour que `copy_object_recursive` la copie à son tour. `self_num` est le
+/// numéro de l'objet source copié quand `obj` en est la valeur entière (voir
+/// `CopyRules::keep_parent_for`), `None` pour une valeur imbriquée.
 fn copy_object_shallow(
     obj: &Object,
+    self_num: Option<u32>,
     next_num: &mut u32,
     copy_map: &mut std::collections::HashMap<u32, u32>,
     queue: &mut Vec<(ObjRef, u32)>,
@@ -2597,7 +3330,9 @@ fn copy_object_shallow(
         Object::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(copy_object_shallow(item, next_num, copy_map, queue, rules)?);
+                out.push(copy_object_shallow(
+                    item, None, next_num, copy_map, queue, rules,
+                )?);
             }
             Ok(Object::Array(out))
         }
@@ -2613,7 +3348,9 @@ fn copy_object_shallow(
             let skip_parent = matches!(
                 dict.get("Type").and_then(|t| t.as_name()),
                 Some("Page") | Some("Pages")
-            ) || (rules.skip_annotation_parent && dict.get("Subtype").is_some());
+            ) || (rules.skip_annotation_parent
+                && dict.get("Subtype").is_some()
+                && !self_num.is_some_and(|n| rules.keep_parent_for.contains(&n)));
             let mut out = Dictionary::new();
             for (k, v) in dict.iter() {
                 if skip_parent && k.as_str() == "Parent" {
@@ -2621,7 +3358,7 @@ fn copy_object_shallow(
                 }
                 out.insert(
                     k.clone(),
-                    copy_object_shallow(v, next_num, copy_map, queue, rules)?,
+                    copy_object_shallow(v, None, next_num, copy_map, queue, rules)?,
                 );
             }
             Ok(Object::Dictionary(out))
@@ -2631,7 +3368,7 @@ fn copy_object_shallow(
             for (k, v) in stream.dict.iter() {
                 out_dict.insert(
                     k.clone(),
-                    copy_object_shallow(v, next_num, copy_map, queue, rules)?,
+                    copy_object_shallow(v, None, next_num, copy_map, queue, rules)?,
                 );
             }
             // Les octets bruts ne sont jamais redécodés/recompressés : le
@@ -2778,8 +3515,8 @@ fn rebuild_document(
             match acroform {
                 Some(acroform) => {
                     let widgets = annotation_refs_on_pages(source, &source_pages)?;
-                    let (filtered, field_overrides) =
-                        acroform_for_redaction(source, &acroform, &widgets);
+                    let (filtered, field_overrides, _) =
+                        acroform_for_widgets(source, &acroform, &widgets);
                     rules.overrides.extend(field_overrides);
                     Some(filtered)
                 }
@@ -2834,6 +3571,12 @@ fn rebuild_document(
             .as_dict()
             .cloned()
             .ok_or_else(|| "copied page is not a dictionary".to_string())?;
+        if dict.get("CropBox").is_none() {
+            if let Some(crop_box) = inherited_attribute(raw_dict, "CropBox", |o| source.get(o).ok())
+            {
+                dict.insert("CropBox", crop_box);
+            }
+        }
         dict.insert("Type", Object::Name("Page".to_string()));
         dict.insert("Parent", Object::Reference(pages_node_ref));
         dict.insert(
@@ -2938,9 +3681,9 @@ fn rebuild_document(
 
 /// Numéros d'objet de toutes les annotations listées dans `/Annots` des
 /// pages `pages` de `source`.
-fn annotation_refs_on_pages(
+fn annotation_refs_on_pages<'a>(
     source: &Document,
-    pages: &[pdf_core::page::Page],
+    pages: impl IntoIterator<Item = &'a pdf_core::page::Page>,
 ) -> Result<std::collections::HashSet<u32>, String> {
     let mut refs = std::collections::HashSet::new();
     for page in pages {
@@ -2956,24 +3699,32 @@ fn annotation_refs_on_pages(
 }
 
 /// Profondeur maximale d'un arbre de champs AcroForm parcouru par
-/// `acroform_for_redaction` : un arbre réel en a quelques niveaux ; au-delà
-/// (arbre forgé), les champs ne sont pas repris.
+/// `acroform_for_widgets` ou `EditSession::prune_field` : un arbre réel en a
+/// quelques niveaux ; au-delà (arbre forgé), le parcours s'arrête.
 const MAX_FIELD_TREE_DEPTH: usize = 32;
 
-/// `/AcroForm` d'un document caviardé (voir `Rebuild::Redacted`) : `/Fields`
-/// et `/CO` ne gardent que les champs encore reliés à un widget présent sur
-/// une page (`widgets`), et `/XFA` est retiré. Renvoie aussi les champs
+/// Nombre maximal de signets visités par
+/// `EditSession::prune_references_to_page` : borne le parcours d'un arbre
+/// `/Outlines` forgé (chaînes `/Next` interminables).
+const MAX_OUTLINE_ITEMS: usize = 100_000;
+
+/// `/AcroForm` restreint aux widgets `widgets` : `/Fields` et `/CO` ne gardent
+/// que les champs reliés à l'un d'eux, et `/XFA` est retiré. Sert à la
+/// sauvegarde caviardée (voir `Rebuild::Redacted`, `widgets` étant ceux encore
+/// présents sur une page) et à la fusion de pages (`insert_pages_from`,
+/// `widgets` étant ceux des pages copiées). Renvoie aussi les champs
 /// intermédiaires à substituer pendant la copie, dont la liste `/Kids` perd
-/// des enfants.
+/// des enfants, et la décision prise pour chaque champ ou widget visité.
 ///
 /// Un champ sans aucun widget (champ masqué ou calculé, sans `/Kids` et qui
-/// n'est pas lui-même un widget) n'a rien à voir avec une zone caviardée :
-/// il est conservé.
-fn acroform_for_redaction(
+/// n'est pas lui-même un widget) n'est attaché à aucune page : il est
+/// conservé.
+#[allow(clippy::type_complexity)]
+fn acroform_for_widgets(
     source: &Document,
     acroform: &Dictionary,
     widgets: &std::collections::HashSet<u32>,
-) -> (Dictionary, HashMap<u32, Object>) {
+) -> (Dictionary, HashMap<u32, Object>, HashMap<u32, bool>) {
     let mut decisions: HashMap<u32, bool> = HashMap::new();
     let mut overrides: HashMap<u32, Object> = HashMap::new();
 
@@ -2998,11 +3749,11 @@ fn acroform_for_redaction(
             .collect();
         filtered.insert(key, Object::Array(kept));
     }
-    (filtered, overrides)
+    (filtered, overrides, decisions)
 }
 
-/// Le champ `field` doit-il survivre au caviardage ? Voir
-/// `acroform_for_redaction`. Mémoïsé dans `decisions`, qui sert aussi de
+/// Le champ `field` est-il relié à l'un des widgets retenus ? Voir
+/// `acroform_for_widgets`. Mémoïsé dans `decisions`, qui sert aussi de
 /// garde contre les cycles (décision provisoire `false` pendant le parcours).
 fn keep_field(
     source: &Document,
@@ -4821,5 +5572,452 @@ mod tests {
         let out = temp_output("encrypted-edit.pdf");
         assert!(session.save_as(&out).is_err());
         assert!(!out.exists(), "aucun fichier ne doit être écrit");
+    }
+
+    // ---- Audit 2026-10-26, constats restants de pdf-edit (#21-#25, #39) ----
+
+    /// Dictionnaire résolu de `obj` (référence ou valeur directe).
+    fn dict_of(doc: &pdf_core::Document, obj: &Object) -> Dictionary {
+        doc.get(obj).unwrap().as_dict().cloned().unwrap()
+    }
+
+    /// Éléments du tableau `obj` (référence ou valeur directe).
+    fn array_of(doc: &pdf_core::Document, obj: &Object) -> Vec<Object> {
+        doc.get(obj).unwrap().as_array().unwrap().to_vec()
+    }
+
+    /// Une page portant un surlignage dont `/QuadPoints` compte `quad`.
+    fn page_with_highlight_quad(quad: &str) -> Vec<u8> {
+        pdf_from_objects(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>".into(),
+                format!(
+                    "<< /Type /Annot /Subtype /Highlight /Rect [10 10 50 30] \
+                     /QuadPoints [{quad}] >>"
+                ),
+            ],
+            "",
+        )
+    }
+
+    /// Audit 2026-10-26 #21 : déplacer un surlignage dont `/QuadPoints` a une
+    /// longueur impaire paniquait (`pair[1]` hors bornes).
+    #[test]
+    fn moving_a_highlight_with_odd_quad_points_does_not_panic() {
+        let mut session =
+            EditSession::from_bytes(page_with_highlight_quad("10 30 50 30 10 10 50"), b"").unwrap();
+        session
+            .set_annotation_rect(0, 0, [110.0, 110.0, 150.0, 130.0])
+            .unwrap();
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        let annot = dict_of(&doc, &Object::Reference(ObjRef::new(4, 0)));
+        assert!(
+            annot.get("QuadPoints").is_none(),
+            "aucun quadrilatère complet : la clé est retirée"
+        );
+
+        // 8 + 1 nombres : le quadrilatère complet est déplacé, le reste ignoré.
+        let mut session =
+            EditSession::from_bytes(page_with_highlight_quad("10 30 50 30 10 10 50 10 99"), b"")
+                .unwrap();
+        session
+            .set_annotation_rect(0, 0, [110.0, 110.0, 150.0, 130.0])
+            .unwrap();
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        let annot = dict_of(&doc, &Object::Reference(ObjRef::new(4, 0)));
+        let quad: Vec<f64> = annot
+            .get("QuadPoints")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(num)
+            .collect();
+        assert_eq!(
+            quad,
+            vec![110.0, 130.0, 150.0, 130.0, 110.0, 110.0, 150.0, 110.0]
+        );
+    }
+
+    /// Une page portant un champ texte `nom` dont le widget est fusionné au
+    /// champ.
+    fn page_with_text_field() -> Vec<u8> {
+        pdf_from_objects(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>".into(),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>".into(),
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (nom) /Rect [10 10 150 30] \
+                 /P 3 0 R >>"
+                    .into(),
+            ],
+            "",
+        )
+    }
+
+    /// Octets décodés du flux `/AP /N` de l'annotation `annot`.
+    fn appearance_bytes(doc: &pdf_core::Document, annot: &Dictionary) -> Vec<u8> {
+        let ap = dict_of(doc, annot.get("AP").unwrap());
+        let Object::Stream(stream) = doc.get(ap.get("N").unwrap()).unwrap() else {
+            panic!("/AP /N n'est pas un flux");
+        };
+        pdf_core::filters::decode_stream(&stream).unwrap()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Audit 2026-10-26 #22 : le texte saisi était écrit en UTF-8 brut dans
+    /// `/V` et dans le flux d'apparence (police WinAnsi), d'où « Ã©tÃ© ».
+    #[test]
+    fn form_value_is_written_as_a_pdf_text_string_and_drawn_in_winansi() {
+        let mut session = EditSession::from_bytes(page_with_text_field(), b"").unwrap();
+        session.set_form_field_value("nom", "été €").unwrap();
+        assert_eq!(session.form_fields().unwrap()[0].value, "été €");
+
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        let field = dict_of(&doc, &Object::Reference(ObjRef::new(4, 0)));
+        let mut expected = vec![0xFE, 0xFF];
+        for unit in "été €".encode_utf16() {
+            expected.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(field.get("V"), Some(&Object::String(expected)));
+        assert_eq!(
+            field.get("V").unwrap().as_text_string().as_deref(),
+            Some("été €")
+        );
+
+        let content = appearance_bytes(&doc, &field);
+        assert!(
+            contains(&content, &[0xE9, b't', 0xE9, b' ', 0x80]),
+            "« été € » doit être dessiné en WinAnsi : {content:?}"
+        );
+        assert!(!contains(&content, &[0xC3, 0xA9]), "UTF-8 dans l'apparence");
+
+        // Un texte ASCII reste écrit tel quel (PDFDocEncoding).
+        let mut session = EditSession::from_bytes(page_with_text_field(), b"").unwrap();
+        session.set_form_field_value("nom", "abc (1)").unwrap();
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        let field = dict_of(&doc, &Object::Reference(ObjRef::new(4, 0)));
+        assert_eq!(field.get("V"), Some(&Object::String(b"abc (1)".to_vec())));
+        assert!(contains(
+            &appearance_bytes(&doc, &field),
+            b"(abc \\(1\\)) Tj"
+        ));
+    }
+
+    /// Audit 2026-10-26 #22, côté annotation `/FreeText` : `/Contents` et
+    /// l'apparence.
+    #[test]
+    fn free_text_contents_and_appearance_are_properly_encoded() {
+        let mut session = EditSession::from_bytes(page_with_text_field(), b"").unwrap();
+        session
+            .add_free_text_annotation(0, [10.0, 50.0, 150.0, 80.0], "Noël", 12.0, (0.0, 0.0, 0.0))
+            .unwrap();
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        let page = doc.page(0).unwrap();
+        let annots = array_of(&doc, page.dict.get("Annots").unwrap());
+        let annot = dict_of(&doc, annots.last().unwrap());
+        let contents = annot.get("Contents").unwrap();
+        assert!(matches!(contents, Object::String(s) if s.starts_with(&[0xFE, 0xFF])));
+        assert_eq!(contents.as_text_string().as_deref(), Some("Noël"));
+        let content = appearance_bytes(&doc, &annot);
+        assert!(contains(&content, b"(No\xEBl) Tj"), "{content:?}");
+    }
+
+    /// Document de deux pages dont le nœud `/Pages` porte un `/CropBox` hérité.
+    fn pages_with_inherited_crop_box() -> Vec<u8> {
+        pdf_from_objects(
+            &[
+                "<< /Type /Catalog /Pages 2 0 R >>".into(),
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] \
+                 /CropBox [10 20 110 120] >>"
+                    .into(),
+                "<< /Type /Page /Parent 2 0 R >>".into(),
+                "<< /Type /Page /Parent 2 0 R /CropBox [0 0 50 50] >>".into(),
+            ],
+            "",
+        )
+    }
+
+    fn crop_box_of(page: &pdf_core::page::Page) -> Option<Vec<f64>> {
+        page.dict
+            .get("CropBox")
+            .and_then(|o| o.as_array())
+            .map(|a| a.iter().map(num).collect())
+    }
+
+    /// Audit 2026-10-26 #23 : un `/CropBox` hérité d'un nœud `/Pages` était
+    /// perdu dès que la page changeait de parent (opération de page, fusion,
+    /// extraction).
+    #[test]
+    fn inherited_crop_box_survives_page_operations_merge_and_extraction() {
+        let inherited = Some(vec![10.0, 20.0, 110.0, 120.0]);
+        let own = Some(vec![0.0, 0.0, 50.0, 50.0]);
+
+        let mut session = EditSession::from_bytes(pages_with_inherited_crop_box(), b"").unwrap();
+        session.rotate_page(1, 90).unwrap();
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        let pages = doc.pages().unwrap();
+        assert_eq!(crop_box_of(&pages[0]), inherited);
+        assert_eq!(crop_box_of(&pages[1]), own, "le /CropBox propre est gardé");
+
+        let source = pdf_core::Document::open(pages_with_inherited_crop_box()).unwrap();
+        let mut session = EditSession::from_bytes(pages_with_inherited_crop_box(), b"").unwrap();
+        session.merge_document(&source).unwrap();
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        let pages = doc.pages().unwrap();
+        assert_eq!(pages.len(), 4);
+        assert_eq!(crop_box_of(&pages[2]), inherited, "page fusionnée");
+
+        let extracted = pdf_core::Document::open(extract_pages(&source, &[0]).unwrap()).unwrap();
+        assert_eq!(crop_box_of(&extracted.pages().unwrap()[0]), inherited);
+        let exported = pdf_core::Document::open(export_optimized(&source).unwrap()).unwrap();
+        assert_eq!(crop_box_of(&exported.pages().unwrap()[0]), inherited);
+    }
+
+    /// Deux pages ; `/AcroForm` (indirect) avec un champ `a` sur la page 1, un
+    /// champ `b` sur la page 2, un groupe `g` avec un widget sur chaque page ;
+    /// un signet vers chaque page (par `/Dest` puis par une action `GoTo`).
+    fn two_pages_with_form_and_outlines() -> Vec<u8> {
+        pdf_from_objects(
+            &[
+                // 1
+                "<< /Type /Catalog /Pages 2 0 R /AcroForm 5 0 R /Outlines 11 0 R >>".into(),
+                // 2
+                "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 200] >>".into(),
+                // 3, 4
+                "<< /Type /Page /Parent 2 0 R /Annots [6 0 R 9 0 R] >>".into(),
+                "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 10 0 R] >>".into(),
+                // 5
+                "<< /Fields [6 0 R 7 0 R 8 0 R] /CO [6 0 R] >>".into(),
+                // 6, 7 : champs fusionnés avec leur widget.
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (a) /Rect [0 0 10 10] /P 3 0 R >>"
+                    .into(),
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (b) /Rect [0 0 10 10] /P 4 0 R >>"
+                    .into(),
+                // 8 : groupe à deux widgets (9 sur la page 1, 10 sur la page 2).
+                "<< /FT /Btn /T (g) /Kids [9 0 R 10 0 R] >>".into(),
+                "<< /Type /Annot /Subtype /Widget /Parent 8 0 R /Rect [0 0 10 10] >>".into(),
+                "<< /Type /Annot /Subtype /Widget /Parent 8 0 R /Rect [0 0 10 10] >>".into(),
+                // 11 : signets.
+                "<< /Type /Outlines /First 12 0 R /Last 13 0 R /Count 2 >>".into(),
+                "<< /Title (Un) /Parent 11 0 R /Next 13 0 R /Dest [3 0 R /Fit] >>".into(),
+                "<< /Title (Deux) /Parent 11 0 R /Prev 12 0 R \
+                 /A << /S /GoTo /D [4 0 R /Fit] >> >>"
+                    .into(),
+            ],
+            "",
+        )
+    }
+
+    /// `/T` des champs de `/AcroForm /Fields` du catalogue de `doc`.
+    fn field_names(doc: &pdf_core::Document) -> Vec<String> {
+        let acroform = dict_of(doc, catalog(doc).get("AcroForm").unwrap());
+        array_of(doc, acroform.get("Fields").unwrap())
+            .iter()
+            .map(|f| {
+                dict_of(doc, f)
+                    .get("T")
+                    .and_then(|t| t.as_text_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Audit 2026-10-26 #25 : supprimer une page laissait dans `/Fields` les
+    /// champs dont tous les widgets étaient sur elle, et des signets vers elle.
+    #[test]
+    fn deleting_a_page_prunes_its_form_fields_and_outline_destinations() {
+        let mut session = EditSession::from_bytes(two_pages_with_form_and_outlines(), b"").unwrap();
+        session.delete_page(0).unwrap();
+        let names: Vec<String> = session
+            .form_fields()
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["b".to_string()],
+            "état courant, avant sauvegarde"
+        );
+
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 1);
+        assert_eq!(field_names(&doc), vec!["b".to_string(), "g".to_string()]);
+        let acroform = dict_of(&doc, catalog(&doc).get("AcroForm").unwrap());
+        assert!(array_of(&doc, acroform.get("CO").unwrap()).is_empty());
+        let group = dict_of(&doc, &Object::Reference(ObjRef::new(8, 0)));
+        assert_eq!(
+            group.get("Kids"),
+            Some(&Object::Array(vec![Object::Reference(ObjRef::new(10, 0))])),
+            "le groupe ne garde que le widget de la page restante"
+        );
+        let first = dict_of(&doc, &Object::Reference(ObjRef::new(12, 0)));
+        assert!(first.get("Dest").is_none(), "signet vers la page supprimée");
+        assert_eq!(first.get("Title"), Some(&Object::String(b"Un".to_vec())));
+        let second = dict_of(&doc, &Object::Reference(ObjRef::new(13, 0)));
+        assert!(second.get("A").is_some(), "signet vers la page restante");
+
+        // L'annulation restaure tout.
+        assert!(session.undo());
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 2);
+        assert_eq!(field_names(&doc), vec!["a", "b", "g"]);
+        let first = dict_of(&doc, &Object::Reference(ObjRef::new(12, 0)));
+        assert!(first.get("Dest").is_some());
+    }
+
+    /// Une page avec un champ texte `nom` ; `/AcroForm` direct dans le
+    /// catalogue, avec `/DR` (police `/Helv`) et `/DA`.
+    fn one_page_form(field: &str, other: &str) -> Vec<u8> {
+        pdf_from_objects(
+            &[
+                format!(
+                    "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R{other}] \
+                     /DR << /Font << /Helv 5 0 R >> >> /DA (/Helv 0 Tf 0 g) >> >>"
+                ),
+                "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] >>".into(),
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /Annots [6 0 R{}] >>",
+                    if other.is_empty() { "" } else { " 8 0 R" }
+                ),
+                format!("<< /FT /Tx /T ({field}) /Kids [6 0 R] >>"),
+                HELVETICA.into(),
+                "<< /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [10 10 150 30] /P 3 0 R >>"
+                    .into(),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>".into(),
+                "<< /Type /Annot /Subtype /Widget /FT /Tx /T (autre) /Rect [10 50 150 70] \
+                 /P 3 0 R >>"
+                    .into(),
+            ],
+            "",
+        )
+    }
+
+    /// Audit 2026-10-26 #25 : à la fusion, les widgets copiés perdaient leur
+    /// `/Parent` et leurs champs n'étaient pas ajoutés à `/Fields` : le
+    /// formulaire fusionné était inerte.
+    #[test]
+    fn merged_pages_bring_their_form_fields_along() {
+        let source = pdf_core::Document::open(one_page_form("nom", " 8 0 R")).unwrap();
+        let mut session = EditSession::from_bytes(one_page_form("nom", ""), b"").unwrap();
+        session.merge_document(&source).unwrap();
+
+        // L'état courant voit les champs fusionnés, avant toute sauvegarde.
+        session.set_form_field_value("autre", "x").unwrap();
+
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 2);
+        assert_eq!(
+            field_names(&doc),
+            vec!["nom", "nom_2", "autre"],
+            "champ homonyme renommé"
+        );
+        let acroform = dict_of(&doc, catalog(&doc).get("AcroForm").unwrap());
+        let fields: Vec<u32> = array_of(&doc, acroform.get("Fields").unwrap())
+            .iter()
+            .map(|f| f.as_reference().unwrap().num)
+            .collect();
+        let merged_page = &doc.pages().unwrap()[1];
+        for widget in array_of(&doc, merged_page.dict.get("Annots").unwrap()) {
+            let widget_num = widget.as_reference().unwrap().num;
+            let dict = dict_of(&doc, &widget);
+            let field = dict
+                .get("Parent")
+                .and_then(|p| p.as_reference())
+                .map_or(widget_num, |p| p.num);
+            assert!(
+                fields.contains(&field),
+                "widget {widget_num} relié à un champ hors de /Fields"
+            );
+        }
+        let dr = dict_of(&doc, acroform.get("DR").unwrap());
+        assert!(dict_of(&doc, dr.get("Font").unwrap()).get("Helv").is_some());
+
+        // Une seule annulation défait la fusion entière, formulaire compris.
+        assert!(session.undo());
+        assert!(session.undo());
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 1);
+        assert_eq!(field_names(&doc), vec!["nom"]);
+    }
+
+    /// Comme `pdf_from_objects`, avec une génération par objet, reportée dans
+    /// l'en-tête `N G obj` et dans la table xref.
+    fn pdf_with_generations(objects: &[(u16, String)]) -> Vec<u8> {
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, (gen, body)) in objects.iter().enumerate() {
+            offsets.push((bytes.len(), *gen));
+            bytes.extend_from_slice(format!("{} {gen} obj\n{body}\nendobj\n", i + 1).as_bytes());
+        }
+        let xref_offset = bytes.len();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1);
+        for (off, gen) in &offsets {
+            xref.push_str(&format!("{off:010} {gen:05} n \n"));
+        }
+        xref.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF",
+            offsets.len() + 1
+        ));
+        bytes.extend_from_slice(xref.as_bytes());
+        bytes
+    }
+
+    /// Audit 2026-10-26 #39 : un objet de génération non nulle était réécrit
+    /// `N 0 obj`, que ses références `N G R` ne désignent pas.
+    #[test]
+    fn rewritten_objects_keep_their_generation_number() {
+        let original = pdf_with_generations(&[
+            (0, "<< /Type /Catalog /Pages 2 0 R >>".into()),
+            (0, "<< /Type /Pages /Kids [3 2 R] /Count 1 >>".into()),
+            (
+                2,
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 1 R] >>".into(),
+            ),
+            (
+                1,
+                "<< /Type /Annot /Subtype /Square /Rect [10 10 50 30] >>".into(),
+            ),
+        ]);
+        let mut session = EditSession::from_bytes(original.clone(), b"").unwrap();
+        session
+            .set_annotation_rect(0, 0, [20.0, 20.0, 60.0, 40.0])
+            .unwrap();
+        session.rotate_page(0, 90).unwrap();
+        let saved = session.to_bytes().unwrap();
+        let update = &saved[original.len()..];
+        assert!(
+            contains(update, b"4 1 obj"),
+            "annotation réécrite sans sa génération"
+        );
+        assert!(
+            contains(update, b"3 2 obj"),
+            "page réécrite sans sa génération"
+        );
+        assert!(!contains(update, b"\n4 0 obj") && !contains(update, b"\n3 0 obj"));
+        assert_eq!(
+            pdf_core::Document::open(saved).unwrap().pages().unwrap()[0].rotate,
+            90
+        );
+    }
+
+    /// Une opération de page refusée pour un indice invalide activait déjà
+    /// l'arbre de pages aplati sans toucher au catalogue : les opérations de
+    /// page suivantes étaient perdues à la sauvegarde.
+    #[test]
+    fn a_rejected_page_operation_does_not_lose_the_following_ones() {
+        let mut session = EditSession::from_bytes(pages_with_inherited_crop_box(), b"").unwrap();
+        assert!(session.delete_page(99).is_err());
+        assert!(session.move_page(0, 99).is_err());
+        assert!(session.rotate_page(99, 90).is_err());
+        session.delete_page(0).unwrap();
+        let doc = pdf_core::Document::open(session.to_bytes().unwrap()).unwrap();
+        assert_eq!(doc.page_count().unwrap(), 1);
     }
 }

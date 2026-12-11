@@ -36,15 +36,18 @@
 //! d'application séparée (`.qlgenerator`/`appex`, bundle et cible de build
 //! distincts d'Xcode), hors périmètre d'un simple binaire `cargo`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::ffi::CString;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
+use objc2::encode::Encode;
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Imp, Sel};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSEventModifierFlags, NSMenu, NSMenuItem,
+    NSApplicationTerminateReply, NSEventModifierFlags, NSMenu, NSMenuItem,
 };
 use objc2_foundation::{ns_string, NSObject, NSObjectProtocol, NSString};
 
@@ -75,8 +78,26 @@ pub enum MenuCommand {
     Quit,
 }
 
-struct MenuTargetIvars {
+/// Pousse une commande et réveille la boucle `egui` (audit 2026-10-26 #30) :
+/// sans `request_repaint`, une commande émise alors que l'app est en
+/// arrière-plan (Quitter depuis le Dock, déconnexion) n'était traitée qu'à
+/// la prochaine frame, qui pouvait ne jamais venir tant que rien d'autre ne
+/// déclenchait un rafraîchissement.
+#[derive(Clone)]
+struct CommandSink {
     sender: Sender<MenuCommand>,
+    wake: Rc<dyn Fn()>,
+}
+
+impl CommandSink {
+    fn send(&self, cmd: MenuCommand) {
+        let _ = self.sender.send(cmd);
+        (self.wake)();
+    }
+}
+
+struct MenuTargetIvars {
+    sink: CommandSink,
 }
 
 define_class!(
@@ -90,54 +111,54 @@ define_class!(
     impl MenuTarget {
         #[unsafe(method(openDocument:))]
         fn open_document(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::OpenDocument);
+            self.ivars().sink.send(MenuCommand::OpenDocument);
         }
 
         #[unsafe(method(exportCopyAs:))]
         fn export_copy_as(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::ExportCopyAs);
+            self.ivars().sink.send(MenuCommand::ExportCopyAs);
         }
 
         #[unsafe(method(toggleDarkMode:))]
         fn toggle_dark_mode(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::ToggleDarkMode);
+            self.ivars().sink.send(MenuCommand::ToggleDarkMode);
         }
 
         #[unsafe(method(saveDocument:))]
         fn save_document(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::Save);
+            self.ivars().sink.send(MenuCommand::Save);
         }
 
         #[unsafe(method(undoEdit:))]
         fn undo_edit(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::Undo);
+            self.ivars().sink.send(MenuCommand::Undo);
         }
 
         #[unsafe(method(redoEdit:))]
         fn redo_edit(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::Redo);
+            self.ivars().sink.send(MenuCommand::Redo);
         }
 
         #[unsafe(method(printDocument:))]
         fn print_document(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::Print);
+            self.ivars().sink.send(MenuCommand::Print);
         }
 
         #[unsafe(method(closeTab:))]
         fn close_tab(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::CloseTab);
+            self.ivars().sink.send(MenuCommand::CloseTab);
         }
 
         #[unsafe(method(quitApp:))]
         fn quit_app(&self, _sender: Option<&AnyObject>) {
-            let _ = self.ivars().sender.send(MenuCommand::Quit);
+            self.ivars().sink.send(MenuCommand::Quit);
         }
     }
 );
 
 impl MenuTarget {
-    fn new(mtm: MainThreadMarker, sender: Sender<MenuCommand>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(MenuTargetIvars { sender });
+    fn new(mtm: MainThreadMarker, sink: CommandSink) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(MenuTargetIvars { sink });
         unsafe { msg_send![super(this), init] }
     }
 }
@@ -156,10 +177,30 @@ pub struct NativeMenu {
 impl NativeMenu {
     /// Construit et installe la barre de menus native, en remplacement de
     /// celle (minimale) que `winit` installe par défaut sur macOS.
-    pub fn install(mtm: MainThreadMarker) -> Self {
+    ///
+    /// `dark` : apparence initiale, alignée sur le thème `egui` appliqué au
+    /// démarrage (audit 2026-10-26 #41). `wake` est appelé après chaque
+    /// commande poussée (typiquement `egui::Context::request_repaint`).
+    ///
+    /// Installe aussi le crochet `applicationShouldTerminate:` (audit
+    /// 2026-10-26 #30, voir `install_terminate_hook`).
+    pub fn install(mtm: MainThreadMarker, dark: bool, wake: impl Fn() + 'static) -> Self {
         let (sender, commands) = channel();
-        let target = MenuTarget::new(mtm, sender);
+        let sink = CommandSink {
+            sender,
+            wake: Rc::new(wake),
+        };
+        let target = MenuTarget::new(mtm, sink.clone());
         let target_obj: &AnyObject = &target;
+
+        set_dark_mode(mtm, dark);
+        TERMINATE_SINK.with(|cell| *cell.borrow_mut() = Some(sink));
+        if !install_terminate_hook(mtm) {
+            eprintln!(
+                "pdf-ui: could not install applicationShouldTerminate:, \
+                 quitting from the Dock or at logout will not ask about unsaved changes"
+            );
+        }
 
         let app = NSApplication::sharedApplication(mtm);
         let main_menu = NSMenu::new(mtm);
@@ -369,27 +410,184 @@ fn window_menu_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
     item
 }
 
-thread_local! {
-    static DARK_MODE: RefCell<bool> = const { RefCell::new(false) };
-}
-
 /// Force l'apparence de l'app (clair/sombre) via `NSApplication.appearance`
 /// plutôt que de suivre l'apparence système — un vrai bouton "mode sombre",
-/// pas juste une lecture passive du thème système. Retourne le nouvel état
-/// pour que l'appelant synchronise les couleurs `egui` (`ctx.set_visuals`).
-pub fn toggle_dark_mode(mtm: MainThreadMarker) -> bool {
-    let now_dark = DARK_MODE.with(|cell| {
-        let mut dark = cell.borrow_mut();
-        *dark = !*dark;
-        *dark
-    });
+/// pas juste une lecture passive du thème système. L'état lui-même vit dans
+/// `ViewerApp::dark_mode` (audit 2026-10-26 #41 : une seule source de vérité,
+/// l'ancien `thread_local` partait de `false` alors que le thème `egui` était
+/// appliqué en sombre au démarrage, d'où un premier clic sans effet).
+pub fn set_dark_mode(mtm: MainThreadMarker, dark: bool) {
     let app = NSApplication::sharedApplication(mtm);
-    let name = if now_dark {
+    let name = if dark {
         unsafe { NSAppearanceNameDarkAqua }
     } else {
         unsafe { NSAppearanceNameAqua }
     };
     let appearance = NSAppearance::appearanceNamed(name);
     app.setAppearance(appearance.as_deref());
-    now_dark
+}
+
+thread_local! {
+    /// Destination des demandes de terminaison venues d'AppKit (Dock,
+    /// déconnexion, `osascript … quit`), voir `application_should_terminate`.
+    static TERMINATE_SINK: RefCell<Option<CommandSink>> = const { RefCell::new(None) };
+    /// Recopié à chaque frame par `ViewerApp::update` (voir
+    /// `set_has_unsaved_changes`) : `applicationShouldTerminate:` est appelé
+    /// par AppKit hors de toute frame `egui` et doit répondre tout de suite.
+    static HAS_UNSAVED_CHANGES: Cell<bool> = const { Cell::new(false) };
+}
+
+/// À appeler à chaque frame : indique s'il reste au moins un onglet avec des
+/// éditions non enregistrées (audit 2026-10-26 #30).
+pub fn set_has_unsaved_changes(dirty: bool) {
+    HAS_UNSAVED_CHANGES.with(|cell| cell.set(dirty));
+}
+
+/// Réponse à `applicationShouldTerminate:` : laisse AppKit terminer tout de
+/// suite s'il n'y a rien à perdre (une déconnexion ou un arrêt du système ne
+/// doivent pas être bloqués sans raison), sinon annule et laisse
+/// `ViewerApp` dérouler l'invite « non enregistré » de `⌘Q`.
+fn terminate_reply(has_unsaved_changes: bool) -> NSApplicationTerminateReply {
+    if has_unsaved_changes {
+        NSApplicationTerminateReply::TerminateCancel
+    } else {
+        NSApplicationTerminateReply::TerminateNow
+    }
+}
+
+/// Implémentation de `-[delegate applicationShouldTerminate:]`, greffée à
+/// l'exécution sur la classe du délégué de `winit` (voir
+/// `install_terminate_hook`). Ne doit jamais paniquer : elle est appelée
+/// depuis du code Objective-C.
+unsafe extern "C-unwind" fn application_should_terminate(
+    _this: *mut AnyObject,
+    _cmd: Sel,
+    _sender: *mut AnyObject,
+) -> NSApplicationTerminateReply {
+    let dirty = HAS_UNSAVED_CHANGES.try_with(Cell::get).unwrap_or(false);
+    let reply = terminate_reply(dirty);
+    if reply == NSApplicationTerminateReply::TerminateCancel {
+        let _ = TERMINATE_SINK.try_with(|cell| {
+            if let Ok(sink) = cell.try_borrow() {
+                if let Some(sink) = sink.as_ref() {
+                    sink.send(MenuCommand::Quit);
+                }
+            }
+        });
+    }
+    reply
+}
+
+/// Audit 2026-10-26 #30 : Quitter depuis le Dock, une déconnexion ou un
+/// `osascript -e 'quit app …'` passent par `-[NSApplication terminate:]`,
+/// qui consulte `applicationShouldTerminate:` du délégué de l'application
+/// — jamais par l'item de menu `quitApp:`. Le délégué appartient à `winit`,
+/// qui vérifie lui-même sa classe (`ApplicationDelegate::get` panique si on
+/// le remplace) : on ne peut donc pas installer notre propre délégué. On
+/// ajoute plutôt la méthode à **sa** classe à l'exécution
+/// (`class_addMethod`, qui refuse d'écraser une méthode existante ; `winit`
+/// 0.30 n'implémente pas celle-ci), puis on réaffecte le même délégué pour
+/// qu'AppKit réévalue les méthodes auxquelles il répond. Renvoie `false` si
+/// le crochet n'a pas pu être posé.
+fn install_terminate_hook(mtm: MainThreadMarker) -> bool {
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(delegate) = app.delegate() else {
+        return false;
+    };
+    let delegate_obj: &AnyObject = delegate.as_ref();
+    let class = delegate_obj.class();
+    let selector = sel!(applicationShouldTerminate:);
+    if class.instance_method(selector).is_some() {
+        // Déjà présente (une autre version de `winit`, ou déjà posée) : on
+        // n'écrase pas une implémentation qu'on ne connaît pas.
+        return false;
+    }
+    let Ok(types) = CString::new(format!(
+        "{}{}{}{}",
+        NSApplicationTerminateReply::ENCODING,
+        <*mut AnyObject>::ENCODING,
+        Sel::ENCODING,
+        <*mut AnyObject>::ENCODING,
+    )) else {
+        return false;
+    };
+    type ShouldTerminateFn = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        Sel,
+        *mut AnyObject,
+    ) -> NSApplicationTerminateReply;
+    // SAFETY : `Imp` est le type opaque d'un pointeur de méthode ; la
+    // signature réelle (self, _cmd, sender) -> NSUInteger correspond à
+    // l'encodage `types` passé à `class_addMethod`.
+    let imp: Imp =
+        unsafe { std::mem::transmute::<ShouldTerminateFn, Imp>(application_should_terminate) };
+    // SAFETY : `class` est une classe déjà enregistrée ; le runtime
+    // Objective-C est thread-safe pour `class_addMethod`, et on est de toute
+    // façon sur le thread principal.
+    let added = unsafe {
+        objc2::ffi::class_addMethod(
+            class as *const objc2::runtime::AnyClass as *mut objc2::runtime::AnyClass,
+            selector,
+            imp,
+            types.as_ptr(),
+        )
+    };
+    if !added.as_bool() {
+        return false;
+    }
+    app.setDelegate(Some(&delegate));
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminate_is_cancelled_only_when_there_are_unsaved_changes() {
+        assert_eq!(
+            terminate_reply(true),
+            NSApplicationTerminateReply::TerminateCancel
+        );
+        assert_eq!(
+            terminate_reply(false),
+            NSApplicationTerminateReply::TerminateNow
+        );
+    }
+
+    /// Sans fenêtre : appelle directement l'implémentation greffée sur le
+    /// délégué, comme le ferait AppKit, et vérifie qu'elle pousse `Quit`
+    /// (et réveille `egui`) seulement s'il y a des éditions à protéger.
+    #[test]
+    fn should_terminate_pushes_quit_and_wakes_only_when_dirty() {
+        let (sender, commands) = channel();
+        let woken = Rc::new(Cell::new(0));
+        let woken_in_sink = woken.clone();
+        TERMINATE_SINK.with(|cell| {
+            *cell.borrow_mut() = Some(CommandSink {
+                sender,
+                wake: Rc::new(move || woken_in_sink.set(woken_in_sink.get() + 1)),
+            })
+        });
+        let call = || unsafe {
+            application_should_terminate(
+                std::ptr::null_mut(),
+                sel!(applicationShouldTerminate:),
+                std::ptr::null_mut(),
+            )
+        };
+
+        set_has_unsaved_changes(false);
+        assert_eq!(call(), NSApplicationTerminateReply::TerminateNow);
+        assert!(commands.try_recv().is_err());
+        assert_eq!(woken.get(), 0);
+
+        set_has_unsaved_changes(true);
+        assert_eq!(call(), NSApplicationTerminateReply::TerminateCancel);
+        assert_eq!(commands.try_recv(), Ok(MenuCommand::Quit));
+        assert_eq!(woken.get(), 1);
+
+        TERMINATE_SINK.with(|cell| *cell.borrow_mut() = None);
+        set_has_unsaved_changes(false);
+    }
 }

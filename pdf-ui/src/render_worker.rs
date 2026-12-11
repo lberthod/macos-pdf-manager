@@ -45,9 +45,25 @@ pub struct BackgroundRenderedPage {
     pub rgba: Vec<u8>,
 }
 
+/// Ce que le thread d'arrière-plan renvoie à `pdf-ui`.
+pub enum WorkerOutput {
+    Page(BackgroundRenderedPage),
+    /// Le document envoyé par `set_document` n'a pas pu être ouvert par le
+    /// thread (audit 2026-10-26 #31 : un PDF chiffré ouvert sans son mot de
+    /// passe laissait miniatures et défilement continu vides, sans message).
+    DocumentFailed {
+        generation: u64,
+        message: String,
+    },
+}
+
 enum Request {
     SetDocument {
         bytes: Vec<u8>,
+        /// Mot de passe utilisateur saisi à l'ouverture (vide pour un
+        /// document non chiffré ou à mot de passe vide) — le thread reparse
+        /// les octets chiffrés d'origine et doit pouvoir les déchiffrer.
+        password: Vec<u8>,
         generation: u64,
     },
     Render {
@@ -63,7 +79,7 @@ enum Request {
 /// récupère les résultats déjà prêts, sans jamais bloquer l'appelant.
 pub struct RenderWorker {
     requests: Sender<Request>,
-    results: Receiver<BackgroundRenderedPage>,
+    results: Receiver<WorkerOutput>,
 }
 
 impl RenderWorker {
@@ -71,7 +87,7 @@ impl RenderWorker {
     /// toute la durée de vie de l'application (voir `ViewerApp::new`).
     pub fn spawn() -> Self {
         let (req_tx, req_rx) = channel::<Request>();
-        let (res_tx, res_rx) = channel::<BackgroundRenderedPage>();
+        let (res_tx, res_rx) = channel::<WorkerOutput>();
 
         std::thread::spawn(move || worker_loop(req_rx, res_tx));
 
@@ -87,10 +103,16 @@ impl RenderWorker {
     /// toute requête de rendu portant une `generation` différente de la
     /// dernière reçue par le thread est silencieusement ignorée, pour ne
     /// jamais afficher une page rastérisée depuis un contenu déjà périmé.
-    pub fn set_document(&self, bytes: Vec<u8>, generation: u64) {
-        let _ = self
-            .requests
-            .send(Request::SetDocument { bytes, generation });
+    ///
+    /// `password` : mot de passe utilisateur du document (vide s'il n'en a
+    /// pas) — voir `Request::SetDocument`. Un échec d'ouverture est remonté
+    /// par `WorkerOutput::DocumentFailed`.
+    pub fn set_document(&self, bytes: Vec<u8>, password: Vec<u8>, generation: u64) {
+        let _ = self.requests.send(Request::SetDocument {
+            bytes,
+            password,
+            generation,
+        });
     }
 
     /// Demande le rendu de `page_index` à `scale` — asynchrone, le résultat
@@ -112,9 +134,10 @@ impl RenderWorker {
         });
     }
 
-    /// Récupère toutes les pages rastérisées disponibles depuis le dernier
-    /// appel (non bloquant) — à appeler une fois par frame.
-    pub fn drain_results(&self) -> Vec<BackgroundRenderedPage> {
+    /// Récupère toutes les pages rastérisées (et les échecs d'ouverture)
+    /// disponibles depuis le dernier appel (non bloquant) — à appeler une
+    /// fois par frame.
+    pub fn drain_results(&self) -> Vec<WorkerOutput> {
         let mut out = Vec::new();
         while let Ok(page) = self.results.try_recv() {
             out.push(page);
@@ -123,7 +146,7 @@ impl RenderWorker {
     }
 }
 
-fn worker_loop(requests: Receiver<Request>, results: Sender<BackgroundRenderedPage>) {
+fn worker_loop(requests: Receiver<Request>, results: Sender<WorkerOutput>) {
     let mut doc: Option<pdf_core::Document> = None;
     let mut generation: u64 = 0;
 
@@ -163,15 +186,28 @@ fn process_request(
     request: Request,
     doc: &mut Option<pdf_core::Document>,
     generation: &mut u64,
-    results: &Sender<BackgroundRenderedPage>,
+    results: &Sender<WorkerOutput>,
 ) {
     match request {
         Request::SetDocument {
             bytes,
+            mut password,
             generation: new_generation,
         } => {
-            *doc = pdf_core::Document::open(bytes).ok();
             *generation = new_generation;
+            let opened = pdf_core::Document::open_with_password(bytes, &password);
+            // Ne garde pas de copie du mot de passe au-delà de l'ouverture.
+            password.fill(0);
+            match opened {
+                Ok(opened) => *doc = Some(opened),
+                Err(e) => {
+                    *doc = None;
+                    let _ = results.send(WorkerOutput::DocumentFailed {
+                        generation: new_generation,
+                        message: e.to_string(),
+                    });
+                }
+            }
         }
         Request::Render {
             kind,
@@ -200,7 +236,7 @@ fn process_request(
             else {
                 return;
             };
-            let _ = results.send(BackgroundRenderedPage {
+            let _ = results.send(WorkerOutput::Page(BackgroundRenderedPage {
                 kind,
                 page_index,
                 scale_key,
@@ -208,7 +244,7 @@ fn process_request(
                 width: pixmap.width(),
                 height: pixmap.height(),
                 rgba: pixmap.data().to_vec(),
-            });
+            }));
         }
     }
 }
@@ -216,6 +252,68 @@ fn process_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ENCRYPTED: &[u8] =
+        include_bytes!("../../pdf-core/tests/fixtures/encrypted_user_password.pdf");
+
+    fn set_and_render(password: &[u8]) -> Vec<WorkerOutput> {
+        let (tx, rx) = channel();
+        let mut doc = None;
+        let mut generation = 0;
+        process_request(
+            Request::SetDocument {
+                bytes: ENCRYPTED.to_vec(),
+                password: password.to_vec(),
+                generation: 7,
+            },
+            &mut doc,
+            &mut generation,
+            &tx,
+        );
+        process_request(
+            Request::Render {
+                kind: RenderKind::Thumbnail,
+                page_index: 0,
+                scale: 0.1,
+                scale_key: 100,
+                generation: 7,
+            },
+            &mut doc,
+            &mut generation,
+            &tx,
+        );
+        drop(tx);
+        rx.into_iter().collect()
+    }
+
+    /// Audit 2026-10-26 #31 : avec le mot de passe saisi à l'ouverture, le
+    /// thread déchiffre et rend les pages d'un PDF protégé.
+    #[test]
+    fn encrypted_document_renders_with_the_user_password() {
+        let outputs = set_and_render(b"secret123");
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            WorkerOutput::Page(page) => {
+                assert_eq!(page.generation, 7);
+                assert!(page.width > 0 && page.height > 0);
+            }
+            WorkerOutput::DocumentFailed { message, .. } => {
+                panic!("expected a rendered page, got an open failure: {message}")
+            }
+        }
+    }
+
+    /// Sans le bon mot de passe, l'échec est remonté (une fois) au lieu de
+    /// laisser miniatures et défilement continu vides sans explication.
+    #[test]
+    fn encrypted_document_without_password_reports_a_failure() {
+        let outputs = set_and_render(b"");
+        assert_eq!(outputs.len(), 1);
+        assert!(matches!(
+            outputs[0],
+            WorkerOutput::DocumentFailed { generation: 7, .. }
+        ));
+    }
 
     #[test]
     fn panic_message_extracts_string_and_str_payloads() {

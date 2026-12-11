@@ -26,6 +26,10 @@
 //!   un opérateur dont la zone *nominale* croise la cible est retiré même
 //!   s'il est en réalité masqué par un clip plus étroit — même logique de
 //!   prudence par sur-suppression.
+//! - Un clip n'est en revanche jamais retiré : sans lui, ce que l'auteur
+//!   avait rogné apparaîtrait. Un pur rognage (`re W n`) est conservé tel
+//!   quel ; un chemin peint qui rogne aussi (`re W f`) et croise la cible
+//!   garde son tracé et son `W`, seule sa peinture devient `n`.
 
 use pdf_core::content::{parse_content_stream, ContentInstruction};
 use pdf_core::display::Matrix;
@@ -335,9 +339,14 @@ pub(crate) fn redact_content_stream(
     // présentes.
     let mut path_points: Vec<(f64, f64)> = Vec::new();
     let mut path_instr_indices: Vec<usize> = Vec::new();
+    // Le chemin en cours porte un `W`/`W*` : il rogne aussi tout ce qui suit.
+    let mut path_clips = false;
     let mut subpath_start = (0.0, 0.0);
 
     let mut keep = vec![true; instructions.len()];
+    // Opérateurs de peinture réécrits en `n` (chemin peint qui sert aussi de
+    // clip, voir le cas `"f" | …` ci-dessous).
+    let mut paint_to_n: HashSet<usize> = HashSet::new();
     let mut redacted_anything = false;
     let mut mc_stack: Vec<MarkedContentFrame> = Vec::new();
 
@@ -511,9 +520,12 @@ pub(crate) fn redact_content_stream(
                 subpath_start = gs.ctm.apply(x, y);
                 path_instr_indices.push(idx);
             }
-            // Le `W`/`W*` fait partie du chemin : si un chemin *peint* est
-            // retiré, son `W` part avec lui plutôt que de rester orphelin.
-            "W" | "W*" => path_instr_indices.push(idx),
+            // Le `W`/`W*` fait partie du chemin. Il ne s'applique qu'à
+            // l'opérateur qui termine le chemin (ISO 32000-1 §8.5.4).
+            "W" | "W*" => {
+                path_instr_indices.push(idx);
+                path_clips = true;
+            }
             // Audit 2026-10-26 #24 : `n` termine un chemin **sans le peindre**
             // (en pratique `re W n`, un pur rognage). Il était traité comme une
             // peinture : un clip croisant la zone perdait son tracé et son `n`
@@ -523,13 +535,24 @@ pub(crate) fn redact_content_stream(
             "n" => {
                 path_points.clear();
                 path_instr_indices.clear();
+                path_clips = false;
             }
             "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" => {
                 if let Some(bbox) = Rect::from_points(&path_points) {
                     if target.intersects(&bbox) {
-                        keep[idx] = false;
-                        for &path_idx in &path_instr_indices {
-                            keep[path_idx] = false;
+                        if path_clips {
+                            // Chemin peint qui sert aussi de clip (`re W f`) :
+                            // retirer tracé et `W` avec la peinture faisait
+                            // disparaître le clip, et tout ce qui suit, que
+                            // l'auteur avait rogné, apparaissait en entier. Le
+                            // tracé et le `W` restent ; seule la peinture est
+                            // remplacée par `n` (fin de chemin sans peinture).
+                            paint_to_n.insert(idx);
+                        } else {
+                            keep[idx] = false;
+                            for &path_idx in &path_instr_indices {
+                                keep[path_idx] = false;
+                            }
                         }
                         redacted_anything = true;
                         for frame in mc_stack.iter_mut() {
@@ -539,6 +562,7 @@ pub(crate) fn redact_content_stream(
                 }
                 path_points.clear();
                 path_instr_indices.clear();
+                path_clips = false;
             }
             "Do" => {
                 if let Some(Object::Name(name)) = ops.first() {
@@ -611,6 +635,10 @@ pub(crate) fn redact_content_stream(
     let mut out = Vec::new();
     for (idx, instr) in instructions.iter().enumerate() {
         if !keep[idx] {
+            continue;
+        }
+        if paint_to_n.contains(&idx) {
+            out.extend_from_slice(b"n\n");
             continue;
         }
         write_instruction(instr, &mut out);
@@ -801,20 +829,51 @@ mod tests {
         );
     }
 
-    /// Un chemin à la fois peint et utilisé comme clip (`re W f`) est bien
-    /// retiré, et son `W` avec lui plutôt que de rester orphelin.
+    /// Un chemin à la fois peint et utilisé comme clip (`re W f`) croisant la
+    /// zone perd sa peinture, remplacée par `n`, mais garde son tracé et son
+    /// `W` : le clip reste en place.
     #[test]
-    fn removes_a_painted_clip_path_together_with_its_w() {
+    fn a_painted_clip_path_keeps_its_clip_but_loses_its_paint() {
         let doc = empty_doc();
         let content = b"10 10 100 100 re W f\n";
         let target = Rect::new(0.0, 0.0, 200.0, 200.0);
         let (out, redacted) =
             redact_content_stream(&doc, content, &Dictionary::new(), target).unwrap();
         assert!(redacted);
+        assert_eq!(
+            String::from_utf8_lossy(&out),
+            "10 10 100 100 re\nW\nn\n",
+            "tracé et `W` gardés, peinture remplacée par `n`"
+        );
+    }
+
+    /// Un chemin peint sans `W` croisant la zone part toujours en entier.
+    #[test]
+    fn a_painted_path_without_clip_is_removed_entirely() {
+        let doc = empty_doc();
+        let content = b"10 10 100 100 re f\n";
+        let target = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let (out, redacted) =
+            redact_content_stream(&doc, content, &Dictionary::new(), target).unwrap();
+        assert!(redacted);
+        assert!(out.iter().all(|b| b.is_ascii_whitespace()));
+    }
+
+    /// Un contenu dessiné après un `re W f` qui croise la zone, mais lui-même
+    /// hors de la zone et débordant du clip, reste rogné : il était dessiné
+    /// en entier une fois le clip retiré, révélant ce que l'auteur masquait.
+    #[test]
+    fn content_after_a_redacted_painted_clip_stays_clipped() {
+        let doc = empty_doc();
+        let content = b"q\n10 10 100 100 re W f\n300 300 200 200 re f\nQ\n";
+        let target = Rect::new(0.0, 0.0, 50.0, 50.0);
+        let (out, redacted) =
+            redact_content_stream(&doc, content, &Dictionary::new(), target).unwrap();
+        assert!(redacted);
+        let out = String::from_utf8_lossy(&out);
         assert!(
-            out.iter().all(|b| b.is_ascii_whitespace()),
-            "tracé, `W` et peinture doivent tous partir : {}",
-            String::from_utf8_lossy(&out)
+            out.contains("10 10 100 100 re\nW\nn\n300 300 200 200 re\nf\n"),
+            "le clip doit précéder le contenu hors zone : {out}"
         );
     }
 }

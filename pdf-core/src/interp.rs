@@ -13,6 +13,18 @@
 //!   clips imbriqués, sauvegardé/restauré par `q`/`Q`) et propagé à chaque
 //!   `DisplayItem` émis ensuite ; son application effective au rendu se
 //!   trouve dans `pdf-render`.
+//! - Modes de rendu du texte (`Tr`, ISO 32000-1 §9.3.6) : portés par chaque
+//!   `DisplayItem::Glyph` (`render_mode`) ; les glyphes sont toujours émis,
+//!   même invisibles (`Tr 3`/`Tr 7`), pour rester extractibles. Les modes 4
+//!   à 7 accumulent le contour des glyphes (espace page) pendant le `BT`/`ET`
+//!   et l'ajoutent au clip courant au `ET` (voir `finish_text_clip`).
+//!   Approximation : un glyphe sans contour disponible (police non intégrée
+//!   sans substitution, Type1 historique) n'ajoute rien au clip ; si aucun
+//!   glyphe n'en a, le clip texte est ignoré plutôt que de tout masquer.
+//! - Pointillés (`d`, ou `/D` d'un `ExtGState`) : normalisés par
+//!   `DashPattern::new`, mis à l'échelle de la CTM à la peinture et portés
+//!   par `DisplayItem::Path::dash`. Les contours de texte (`Tr 1`/`2`/`5`/`6`)
+//!   restent tracés pleins.
 //! - Les patterns, shadings et le contenu marqué sont ignorés.
 //! - Les images XObject ne sont pas décodées (position seulement).
 
@@ -21,8 +33,8 @@ use std::rc::Rc;
 
 use crate::content::{parse_content_stream, ContentInstruction};
 use crate::display::{
-    ClipPath, ClipStack, Color, DecodedImage, DisplayItem, DisplayList, FillRule, Matrix, PaintOp,
-    PathSegment,
+    ClipPath, ClipStack, Color, DashPattern, DecodedImage, DisplayItem, DisplayList, FillRule,
+    Matrix, PaintOp, PathSegment, TextRenderMode,
 };
 use crate::document::Document;
 use crate::error::Result;
@@ -65,6 +77,14 @@ const MAX_CLIP_DEPTH: usize = 64;
 /// images au-delà du budget ne sont pas peintes (`pixels: None`).
 const MAX_PAGE_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Nombre maximal de segments de contour accumulés dans le clip d'un objet
+/// texte (`Tr` 4 à 7). Une page de texte dense en mode clip (quelques
+/// milliers de glyphes de quelques dizaines de segments) reste loin en
+/// dessous ; au-delà (flux hostile), le clip texte de ce `BT`/`ET` est
+/// abandonné — le contenu est moins rogné, jamais masqué à tort, comme pour
+/// `MAX_CLIP_DEPTH`.
+const MAX_TEXT_CLIP_SEGMENTS: usize = 500_000;
+
 #[derive(Debug, Clone)]
 struct GraphicsState {
     ctm: Matrix,
@@ -80,6 +100,12 @@ struct GraphicsState {
     font: Option<String>,
     font_size: f64,
     text_rise: f64,
+    /// Mode de rendu du texte (`Tr`), partie de l'état texte donc sauvegardé
+    /// par `q`/`Q` (ISO 32000-1 §9.3.1).
+    text_render_mode: TextRenderMode,
+    /// Motif de pointillés courant (`d`), en espace utilisateur ; `None` =
+    /// trait plein.
+    dash: Option<DashPattern>,
     /// Chaîne de clips actifs (intersection) — `None` = pas de clip. Fait
     /// partie de l'état graphique : sauvegardé/restauré par `q`/`Q` comme le
     /// reste de `GraphicsState`.
@@ -102,6 +128,8 @@ impl Default for GraphicsState {
             font: None,
             font_size: 0.0,
             text_rise: 0.0,
+            text_render_mode: TextRenderMode::Fill,
+            dash: None,
             clip: None,
         }
     }
@@ -124,6 +152,11 @@ pub struct Interpreter<'a> {
     pending_clip: Option<FillRule>,
     text_matrix: Matrix,
     text_line_matrix: Matrix,
+    /// Contours (espace page) des glyphes montrés en mode clip (`Tr` 4 à 7)
+    /// dans l'objet texte courant, ajoutés au clip au `ET`.
+    text_clip: Vec<PathSegment>,
+    /// `MAX_TEXT_CLIP_SEGMENTS` dépassé dans l'objet texte courant.
+    text_clip_overflow: bool,
     resources_stack: Vec<Dictionary>,
     depth: usize,
     /// Cache des polices déjà chargées (`Font::load`), clé par référence
@@ -167,6 +200,8 @@ impl<'a> Interpreter<'a> {
             pending_clip: None,
             text_matrix: Matrix::IDENTITY,
             text_line_matrix: Matrix::IDENTITY,
+            text_clip: Vec::new(),
+            text_clip_overflow: false,
             resources_stack: vec![resources],
             depth: 0,
             font_cache: BTreeMap::new(),
@@ -410,6 +445,14 @@ impl<'a> Interpreter<'a> {
                 }
             }
             "w" => self.gs.line_width = num(ops, 0),
+            "d" => {
+                self.gs.dash = match (ops.first(), ops.get(1)) {
+                    (Some(Object::Array(array)), phase) => {
+                        dash_from(array, phase.map_or(0.0, obj_num))
+                    }
+                    _ => None,
+                };
+            }
 
             // Construction de chemin.
             "m" => {
@@ -529,8 +572,10 @@ impl<'a> Interpreter<'a> {
             "BT" => {
                 self.text_matrix = Matrix::IDENTITY;
                 self.text_line_matrix = Matrix::IDENTITY;
+                self.text_clip.clear();
+                self.text_clip_overflow = false;
             }
-            "ET" => {}
+            "ET" => self.finish_text_clip(),
             "Tf" => {
                 if let Some(Object::Name(name)) = ops.first() {
                     self.gs.font = Some(name.clone());
@@ -542,7 +587,20 @@ impl<'a> Interpreter<'a> {
             "Tz" => self.gs.h_scale = num(ops, 0) / 100.0,
             "TL" => self.gs.leading = num(ops, 0),
             "Ts" => self.gs.text_rise = num(ops, 0),
-            "Tr" => {} // mode de rendu du texte : ignoré (pas de rendu réel pour l'instant).
+            "Tr" => {
+                // Un réel entier (`3.0 Tr`) est toléré ; tout le reste
+                // (non numérique, hors 0..=7) laisse le mode courant.
+                let mode = match ops.first() {
+                    Some(Object::Integer(n)) => TextRenderMode::from_operand(*n),
+                    Some(Object::Real(f)) if f.fract() == 0.0 && f.abs() < 8.5 => {
+                        TextRenderMode::from_operand(*f as i64)
+                    }
+                    _ => None,
+                };
+                if let Some(mode) = mode {
+                    self.gs.text_render_mode = mode;
+                }
+            }
             "Td" => {
                 let m = Matrix::translation(num(ops, 0), num(ops, 1)).then(&self.text_line_matrix);
                 self.text_line_matrix = m;
@@ -612,7 +670,7 @@ impl<'a> Interpreter<'a> {
             "Do" => self.do_xobject(ops)?,
 
             // Contenu marqué, groupes de compatibilité, autres paramètres
-            // d'état graphique (J, j, M, d, ri, i) : ignorés à ce stade.
+            // d'état graphique (J, j, M, ri, i) : ignorés à ce stade.
             _ => {}
         }
         Ok(())
@@ -647,6 +705,11 @@ impl<'a> Interpreter<'a> {
                     self.gs.clip = Some(Rc::new(stack));
                 }
             }
+            let dash = if matches!(paint, PaintOp::Stroke | PaintOp::FillStroke) {
+                self.dash_in_page_space()
+            } else {
+                None
+            };
             self.display.items.push(DisplayItem::Path {
                 segments,
                 paint,
@@ -655,6 +718,7 @@ impl<'a> Interpreter<'a> {
                 stroke_color: self.gs.stroke_color,
                 fill_alpha: self.gs.fill_alpha,
                 stroke_alpha: self.gs.stroke_alpha,
+                dash,
                 line_width: self.gs.line_width,
                 sets_clip,
                 clip: clip_before,
@@ -662,6 +726,44 @@ impl<'a> Interpreter<'a> {
         }
         self.current_path.clear();
         self.pending_clip = None;
+    }
+
+    /// Motif de pointillés courant ramené en espace page : les longueurs de
+    /// `d` sont en espace utilisateur (ISO 32000-1 §8.4.3.6), alors que les
+    /// segments émis sont déjà transformés par la CTM. Mise à l'échelle par
+    /// le facteur d'échelle moyen de la CTM (`sqrt(|det|)`), exact pour une
+    /// CTM sans étirement anisotrope.
+    fn dash_in_page_space(&self) -> Option<DashPattern> {
+        let dash = self.gs.dash.as_ref()?;
+        let m = &self.gs.ctm;
+        let factor = (m.a * m.d - m.b * m.c).abs().sqrt();
+        if factor == 1.0 {
+            Some(dash.clone())
+        } else {
+            dash.scaled(factor)
+        }
+    }
+
+    /// `ET` : ajoute au clip courant l'union des contours accumulés par les
+    /// glyphes montrés en mode clip (`Tr` 4 à 7) — ISO 32000-1 §9.3.6, le
+    /// clip texte ne s'applique qu'après la fin de l'objet texte, et dure
+    /// jusqu'au `Q` qui restaure l'état graphique.
+    fn finish_text_clip(&mut self) {
+        let segments = std::mem::take(&mut self.text_clip);
+        let overflow = std::mem::replace(&mut self.text_clip_overflow, false);
+        if segments.is_empty() || overflow {
+            return;
+        }
+        let depth = self.gs.clip.as_deref().map_or(0, Vec::len);
+        if depth >= MAX_CLIP_DEPTH {
+            return;
+        }
+        let mut stack: Vec<ClipPath> = self.gs.clip.as_deref().cloned().unwrap_or_default();
+        stack.push(ClipPath {
+            segments: Rc::from(segments),
+            fill_rule: FillRule::NonZero,
+        });
+        self.gs.clip = Some(Rc::new(stack));
     }
 
     fn show_text(&mut self, bytes: &[u8]) {
@@ -743,6 +845,19 @@ impl<'a> Interpreter<'a> {
             self.gs.text_rise,
         );
         let transform = scale.then(&self.text_matrix).then(&self.gs.ctm);
+        let render_mode = self.gs.text_render_mode;
+
+        if render_mode.clips() && !self.text_clip_overflow {
+            if let Some(outline) = &outline {
+                if self.text_clip.len() + outline.len() > MAX_TEXT_CLIP_SEGMENTS {
+                    self.text_clip_overflow = true;
+                    self.text_clip = Vec::new();
+                } else {
+                    self.text_clip
+                        .extend(outline.iter().map(|seg| seg.transformed(&transform)));
+                }
+            }
+        }
 
         self.display.items.push(DisplayItem::Glyph {
             font: font_name.to_string(),
@@ -753,6 +868,9 @@ impl<'a> Interpreter<'a> {
             advance_is_estimated,
             outline,
             clip: self.gs.clip.clone(),
+            render_mode,
+            stroke_color: self.gs.stroke_color,
+            line_width: self.gs.line_width,
         });
 
         let word_spacing = if apply_word_spacing {
@@ -787,6 +905,12 @@ impl<'a> Interpreter<'a> {
             }
             if let Some(ca_stroke) = dict.get("CA").and_then(as_f64) {
                 self.gs.stroke_alpha = ca_stroke.clamp(0.0, 1.0);
+            }
+            // `/D [[tableau] phase]` (ISO 32000-1 §8.4.5, tableau 58).
+            if let Some(d) = dict.get("D").and_then(|o| o.as_array()) {
+                if let (Some(Object::Array(array)), phase) = (d.first(), d.get(1)) {
+                    self.gs.dash = dash_from(array, phase.map_or(0.0, obj_num));
+                }
             }
         }
         Ok(())
@@ -984,6 +1108,25 @@ fn obj_num(o: &Object) -> f64 {
         Object::Real(f) => *f,
         _ => 0.0,
     }
+}
+
+/// Motif de pointillés à partir des opérandes de `d` (ou de `/D`). Une entrée
+/// non numérique rend le motif invalide (trait plein), comme une valeur
+/// négative — voir `DashPattern::new`. Le tableau n'est pas recopié au-delà
+/// de `DashPattern::MAX_ENTRIES` entrées.
+fn dash_from(array: &[Object], phase: f64) -> Option<DashPattern> {
+    if array.len() > DashPattern::MAX_ENTRIES {
+        return None;
+    }
+    let values = array
+        .iter()
+        .map(|o| match o {
+            Object::Integer(n) => Some(*n as f64),
+            Object::Real(f) => Some(*f),
+            _ => None,
+        })
+        .collect::<Option<Vec<f64>>>()?;
+    DashPattern::new(values, phase)
 }
 
 fn matrix_from(ops: &[Object]) -> Option<Matrix> {
@@ -1730,5 +1873,198 @@ mod tests {
             panic!("un item image attendu");
         };
         assert!(pixels.is_none());
+    }
+
+    /// Ressources avec une police standard `/F1` (Helvetica, résolue en
+    /// Unicode via WinAnsi ; contour via la substitution système sur macOS)
+    /// et un `ExtGState` `/GS1` portant un motif de pointillés `/D`.
+    fn text_and_dash_resources() -> Dictionary {
+        let mut f1 = Dictionary::new();
+        f1.insert("Type", Object::Name("Font".into()));
+        f1.insert("Subtype", Object::Name("Type1".into()));
+        f1.insert("BaseFont", Object::Name("Helvetica".into()));
+        f1.insert("Encoding", Object::Name("WinAnsiEncoding".into()));
+        let mut fonts = Dictionary::new();
+        fonts.insert("F1", Object::Dictionary(f1));
+        let mut gs1 = Dictionary::new();
+        gs1.insert(
+            "D",
+            Object::Array(vec![
+                Object::Array(vec![Object::Integer(6), Object::Integer(3)]),
+                Object::Integer(2),
+            ]),
+        );
+        let mut ext = Dictionary::new();
+        ext.insert("GS1", Object::Dictionary(gs1));
+        let mut resources = Dictionary::new();
+        resources.insert("Font", Object::Dictionary(fonts));
+        resources.insert("ExtGState", Object::Dictionary(ext));
+        resources
+    }
+
+    fn glyph_modes(display: &DisplayList) -> Vec<(Option<char>, TextRenderMode)> {
+        display
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Glyph {
+                    unicode,
+                    render_mode,
+                    ..
+                } => Some((*unicode, *render_mode)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `Tr` est porté par chaque glyphe ; `Tr 3` (invisible) émet quand même
+    /// ses glyphes, avec leur Unicode (extraction/recherche) ; `q`/`Q`
+    /// restaure le mode ; un opérande invalide laisse le mode courant.
+    #[test]
+    fn text_render_mode_is_carried_by_glyphs_and_saved_by_q() {
+        let doc = doc_from_objects(&catalog_and_pages());
+        let content = b"BT /F1 12 Tf (a) Tj 1 Tr (b) Tj q 3 Tr (c) Tj Q (d) Tj \
+                        9 Tr (e) Tj /X Tr (f) Tj 7.0 Tr (g) Tj ET";
+        let display = Interpreter::run_page(&doc, text_and_dash_resources(), content).unwrap();
+        assert_eq!(
+            glyph_modes(&display),
+            vec![
+                (Some('a'), TextRenderMode::Fill),
+                (Some('b'), TextRenderMode::Stroke),
+                (Some('c'), TextRenderMode::Invisible),
+                (Some('d'), TextRenderMode::Stroke),
+                (Some('e'), TextRenderMode::Stroke),
+                (Some('f'), TextRenderMode::Stroke),
+                (Some('g'), TextRenderMode::Clip),
+            ]
+        );
+    }
+
+    /// Les glyphes portent aussi la couleur et l'épaisseur traçantes
+    /// courantes, utilisées par les modes contour (`Tr 1`/`2`/`5`/`6`).
+    #[test]
+    fn glyph_carries_stroke_color_and_line_width() {
+        let doc = doc_from_objects(&catalog_and_pages());
+        let content = b"0 0 1 RG 2.5 w BT /F1 12 Tf 2 Tr (a) Tj ET";
+        let display = Interpreter::run_page(&doc, text_and_dash_resources(), content).unwrap();
+        let Some(DisplayItem::Glyph {
+            stroke_color,
+            line_width,
+            ..
+        }) = display.items.first()
+        else {
+            panic!("glyphe attendu");
+        };
+        assert_eq!(*stroke_color, Color::Rgb(0.0, 0.0, 1.0));
+        assert_eq!(*line_width, 2.5);
+    }
+
+    /// `Tr 7` : au `ET`, le contour des glyphes devient un clip pour la
+    /// suite (pas pour les glyphes eux-mêmes), retiré par le `Q`.
+    #[test]
+    fn clip_text_mode_adds_glyph_outlines_to_the_clip_after_et() {
+        let doc = doc_from_objects(&catalog_and_pages());
+        let content = b"q BT /F1 100 Tf 7 Tr 10 10 Td (H) Tj ET 0 0 300 300 re f Q \
+                        0 0 300 300 re f";
+        let display = Interpreter::run_page(&doc, text_and_dash_resources(), content).unwrap();
+        let Some(DisplayItem::Glyph { outline, clip, .. }) = display.items.first() else {
+            panic!("glyphe attendu en premier");
+        };
+        if outline.is_none() {
+            eprintln!("no Helvetica outline on this platform, skipping clip assertions");
+            return;
+        }
+        assert!(clip.is_none(), "le clip texte ne s'applique qu'après ET");
+        let fills: Vec<&Option<ClipStack>> = display
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Path { clip, .. } => Some(clip),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 2);
+        let text_clip = fills[0].as_ref().expect("clip texte attendu après ET");
+        assert_eq!(text_clip.len(), 1);
+        // Contour en espace page : le « H » de 100 pt commence vers x = 10.
+        assert!(text_clip[0]
+            .segments
+            .iter()
+            .any(|s| matches!(s, PathSegment::MoveTo((x, _)) if *x > 10.0 && *x < 30.0)));
+        assert!(fills[1].is_none(), "Q doit retirer le clip texte");
+    }
+
+    /// Tant qu'aucun glyphe n'a de contour (police non résolue), un `Tr 7`
+    /// n'ajoute aucun clip : mieux vaut trop peindre que tout masquer.
+    #[test]
+    fn clip_text_mode_without_outlines_adds_no_clip() {
+        let (doc, resources) = doc_with_page("");
+        let content = b"BT /Nope 12 Tf 7 Tr (abc) Tj ET 0 0 10 10 re f";
+        let display = Interpreter::run_page(&doc, resources, content).unwrap();
+        let Some(DisplayItem::Path { clip, .. }) = display.items.last() else {
+            panic!("remplissage attendu");
+        };
+        assert!(clip.is_none());
+    }
+
+    fn path_dashes(display: &DisplayList) -> Vec<Option<DashPattern>> {
+        display
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                DisplayItem::Path { dash, .. } => Some(dash.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `d` : motif normalisé, mis à l'échelle de la CTM, sauvegardé par
+    /// `q`/`Q`, réservé aux traits ; tableau vide, nul, négatif ou non
+    /// numérique = trait plein ; `/D` d'un `ExtGState` aussi pris en compte.
+    #[test]
+    fn dash_operator_sets_a_normalized_pattern_on_strokes() {
+        let doc = doc_from_objects(&catalog_and_pages());
+        let content = b"0 0 m 100 0 l [4 2] 1 d S \
+                        0 0 m 100 0 l f \
+                        q 2 0 0 2 0 0 cm 0 0 m 10 0 l S Q \
+                        [3] 0 d 0 0 m 100 0 l S \
+                        [] 0 d 0 0 m 100 0 l S \
+                        [0 0] 0 d 0 0 m 100 0 l S \
+                        [5 -1] 0 d 0 0 m 100 0 l S \
+                        [5 /X] 0 d 0 0 m 100 0 l S \
+                        /GS1 gs 0 0 m 100 0 l B";
+        let display = Interpreter::run_page(&doc, text_and_dash_resources(), content).unwrap();
+        let pattern = |array: &[f64], phase: f64| {
+            Some(DashPattern {
+                array: array.to_vec(),
+                phase,
+            })
+        };
+        assert_eq!(
+            path_dashes(&display),
+            vec![
+                pattern(&[4.0, 2.0], 1.0),
+                None, // remplissage seul : pas de motif.
+                pattern(&[8.0, 4.0], 2.0),
+                pattern(&[3.0, 3.0], 0.0),
+                None,
+                None,
+                None,
+                None,
+                pattern(&[6.0, 3.0], 2.0),
+            ]
+        );
+    }
+
+    /// Entrées hostiles : un tableau `d` démesuré n'est pas recopié et donne
+    /// un trait plein ; un motif minuscule reste un motif (c'est le rendu
+    /// qui borne le nombre de tirets, voir `DashPattern::fits`).
+    #[test]
+    fn oversized_dash_array_is_rejected() {
+        let doc = doc_from_objects(&catalog_and_pages());
+        let content = format!("[{}] 0 d 0 0 m 100 0 l S", "1 ".repeat(100_000));
+        let display =
+            Interpreter::run_page(&doc, text_and_dash_resources(), content.as_bytes()).unwrap();
+        assert_eq!(path_dashes(&display), vec![None]);
     }
 }

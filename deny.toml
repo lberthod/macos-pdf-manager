@@ -1,63 +1,104 @@
-# cargo-deny configuration — AUDIT_FIXES_2026-09-03.md #17.
+# cargo-deny configuration — AUDIT_FIXES_2026-09-03.md #17,
+# AUDIT_2026-10-26.md #34.
 #
-# `cargo audit`/`cargo deny check` ne sont pas encore bloquants en CI (voir
-# le job `audit`, non bloquant, dans .github/workflows/ci.yml) : ce fichier
-# documente les avisories connues et pourquoi elles ne sont pas jugées
-# exploitables dans le contexte de cette app, plutôt que de les faire
-# disparaître silencieusement d'un futur `cargo deny check` bloquant.
+# Bloquant en CI (job `deny` de .github/workflows/ci.yml) depuis l'audit du
+# 2026-10-26. Chaque exception ci-dessous dit pourquoi l'avis n'est pas jugé
+# exploitable dans cette app, plutôt que de le faire disparaître en silence.
+# `.cargo/audit.toml` reprend les mêmes identifiants pour `cargo audit` (qui
+# ne lit pas ce fichier).
 #
 # Revoir cette liste à chaque mise à jour de `Cargo.lock` qui touche l'une de
 # ces crates, et à chaque montée de version majeure des dépendances GUI
-# (`eframe`/`egui`/`wgpu`) qui purgerait probablement plusieurs de ces
-# transitives d'un coup.
+# (`eframe`/`egui`/`wgpu`), qui purgerait probablement plusieurs de ces
+# transitives d'un coup. `cargo deny check` signale une exception devenue
+# inutile (`advisory-not-detected`) : la retirer alors.
+#
+# Dernière revue : 2026-12-11, après `cargo update` (AUDIT_2026-10-26.md #45).
+# Retirées à cette occasion, car plus détectées :
+# - RUSTSEC-2026-0257 (webbrowser) : corrigé par webbrowser 1.2.8 ;
+# - RUSTSEC-2024-0436 (paste) : avis « non maintenu » sur une transitive,
+#   hors du périmètre bloquant (voir `unmaintained` ci-dessous).
 
 [advisories]
+# Une crate non maintenue n'est bloquante que si le workspace en dépend
+# directement : c'est là qu'on peut agir (changer de crate). Sur les
+# transitives de la chaîne GUI, on ne peut qu'attendre une mise à jour
+# d'eframe/egui. Connues à ce jour, non bloquantes :
+# - paste (RUSTSEC-2024-0436), proc-macro via metal -> wgpu-hal et
+#   accesskit_windows : compile-time uniquement ;
+# - zvariant, zvariant_derive, zbus_names (RUSTSEC-2026-0370/0371/0372), via
+#   zbus (accessibilité AT-SPI d'accesskit_unix, portail XDG de rfd) :
+#   D-Bus, Linux uniquement, absents du binaire macOS.
+unmaintained = "workspace"
+# Une version retirée de crates.io (yanked) l'est presque toujours pour un
+# bug : bloquant, comme `cargo audit --deny yanked`.
+yanked = "deny"
 ignore = [
     # RSA (rsa 0.9.10, via pdf-core::signature) : timing side-channel sur le
-    # déchiffrement RSA. Ce moteur n'utilise `rsa` que pour la
+    # déchiffrement RSA (Marvin). Ce moteur n'utilise `rsa` que pour la
     # *vérification* de signature (opération publique), jamais pour
-    # déchiffrer avec une clé privée — le vecteur d'attaque décrit ne
+    # déchiffrer avec une clé privée : le vecteur d'attaque décrit ne
     # s'applique pas. Pas de correctif publié à ce jour.
-    "RUSTSEC-2023-0071",
+    { id = "RUSTSEC-2023-0071", reason = "rsa sert uniquement à vérifier des signatures (clé publique), jamais à déchiffrer" },
 
-    # quick-xml (deux versions coexistent, tirées par des dépendances macOS
-    # de la chaîne GUI eframe/egui — pas de code de ce projet ne parse de
-    # XML avec quick-xml). DoS par entrée hostile : hors de portée, ce
-    # projet ne fait jamais passer de contenu PDF/utilisateur non fiable par
-    # ce chemin.
-    "RUSTSEC-2026-0194",
-    "RUSTSEC-2026-0195",
-
-    # webbrowser (via egui-winit -> eframe) : injection d'argument via la
-    # variable d'environnement $BROWSER sur Unix. Jamais invoqué par ce
-    # projet (aucun lien "ouvrir dans le navigateur"), et $BROWSER n'est de
-    # toute façon jamais sous contrôle d'un PDF ouvert.
-    "RUSTSEC-2026-0257",
-
-    # paste (proc-macro, via metal -> wgpu-hal, backend GPU macOS) : non
-    # maintenue mais purement compile-time (génération de noms), aucune
-    # exécution ni surface d'attaque à l'exécution.
-    "RUSTSEC-2024-0436",
+    # quick-xml 0.30.0, via zbus_xml -> atspi -> accesskit_unix (accessibilité
+    # AT-SPI d'egui-winit sous Linux) : DoS sur XML hostile. Linux
+    # uniquement, absent du binaire macOS, et ce XML est l'introspection
+    # D-Bus du bus de session, jamais du contenu PDF ou utilisateur. La
+    # version 0.39 tirée par ailleurs a disparu avec `cargo update`.
+    { id = "RUSTSEC-2026-0194", reason = "quick-xml via accesskit_unix (Linux), ne parse que l'introspection D-Bus" },
+    { id = "RUSTSEC-2026-0195", reason = "quick-xml via accesskit_unix (Linux), ne parse que l'introspection D-Bus" },
 
     # ttf-parser (deux versions : une directe de pdf-core::font pour le
     # parsing de polices intégrées, une transitive via ab_glyph/epaint pour
     # le rendu de texte egui) : signalée non maintenue, pas une
-    # vulnérabilité connue. À surveiller — c'est la seule de cette liste
-    # directement dans le chemin d'analyse de contenu PDF non fiable.
-    "RUSTSEC-2026-0192",
+    # vulnérabilité connue. À surveiller : c'est la seule de cette liste
+    # directement dans le chemin d'analyse de contenu PDF non fiable, et le
+    # harnais `fuzz/` (cibles render_document et extract_text) l'exerce.
+    { id = "RUSTSEC-2026-0192", reason = "non maintenue, sans vulnérabilité connue ; parsing de polices couvert par le fuzzing" },
 ]
 
-# `cms` (0.3.0-pre.2, pdf-core::signature) est en pré-version : seule
+# `cms` (0.3.0-rc.2, pdf-core::signature) est en pré-version : seule
 # exception assumée à la préférence pour des crates stables (voir la doc de
 # module de `pdf-core::signature`), faute d'alternative mature pour
-# CMS/PKCS#7 en Rust pur. Pas une entrée `ignore` (pas d'avisory connue),
-# juste à repasser en revue quand une version stable sort.
+# CMS/PKCS#7 en Rust pur. Pas une entrée `ignore` (pas d'avis connu),
+# juste à repasser en revue quand une version stable sort. `cargo update`
+# l'a fait passer de 0.3.0-pre.2 à 0.3.0-rc.2 (une pré-version satisfait la
+# contrainte `0.3.0-pre.2`) : les tests de vérification de signature
+# passent avec cette version.
 
 [bans]
 multiple-versions = "allow"
 
 [licenses]
-allow = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Unicode-3.0", "Zlib", "MPL-2.0", "CC0-1.0"]
+# MPL-2.0 n'est tirée par aucune dépendance aujourd'hui ; elle reste
+# autorisée (choix antérieur du projet) sans que cargo-deny le signale.
+unused-allowed-license = "allow"
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    # Domaine public : hexf-parse, via naga -> wgpu.
+    "CC0-1.0",
+    # Boost : permissive, approuvée OSI. clipboard-win et error-code, via
+    # arboard -> egui-winit (presse-papiers sous Windows).
+    "BSL-1.0",
+]
+
+# Polices par défaut d'egui (Hack, Noto Emoji, Ubuntu Light, emoji-icon-font), compilées
+# dans le binaire PapyrusPDF. OFL-1.1 et la licence Ubuntu Font (UFL-1.0,
+# sans identifiant SPDX) autorisent la redistribution avec le binaire,
+# à condition d'y joindre leur texte de licence. Exception limitée à cette
+# crate : ces licences de police n'ont pas à être acceptées pour du code.
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "LicenseRef-UFL-1.0"]
 
 [sources]
 unknown-registry = "deny"

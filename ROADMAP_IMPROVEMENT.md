@@ -299,6 +299,10 @@ du travail plateforme, pas la compilation :
 3. Tester réellement sur les deux plateformes (pas seulement "ça compile") —
    CI multi-OS (GitHub Actions matrix `windows-latest`/`ubuntu-latest`) pour
    attraper les régressions de rendu/interaction spécifiques à chaque OS.
+   *Fait en partie (AUDIT_2026-10-26.md #34)* : un job `ubuntu-latest` teste
+   les crates moteur et compile `pdf-ui`. Reste : Windows, les tests golden
+   hors macOS (il faudrait des polices de substitution embarquées plutôt que
+   `/System/Library/Fonts`), et le code mort propre à macOS dans `pdf-ui`.
 
 **Effort : L** pour un support Windows basique fonctionnel, **XL** pour un
 vrai support des trois plateformes au niveau de qualité macOS actuel.

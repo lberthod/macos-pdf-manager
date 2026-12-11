@@ -18,6 +18,18 @@ path = "../pdf-core"
 [dependencies.pdf-render]
 path = "../pdf-render"
 
+[dependencies.pdf-text]
+path = "../pdf-text"
+
+# Back-end GPU : optionnel (voir fuzz_targets/render_document_gpu.rs), il tire
+# wgpu et n'a d'intérêt que sur une machine avec un adaptateur.
+[dependencies.pdf-render-gpu]
+path = "../pdf-render-gpu"
+optional = true
+
+[features]
+gpu = ["dep:pdf-render-gpu"]
+
 [[bin]]
 name = "parse_document"
 path = "fuzz_targets/parse_document.rs"
@@ -31,3 +43,18 @@ path = "fuzz_targets/render_document.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "extract_text"
+path = "fuzz_targets/extract_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "render_document_gpu"
+path = "fuzz_targets/render_document_gpu.rs"
+test = false
+doc = false
+bench = false
+required-features = ["gpu"]

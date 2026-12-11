@@ -61,9 +61,12 @@ use eframe::egui;
 #[cfg(target_os = "macos")]
 use native_menu::{MenuCommand, NativeMenu};
 use pdf_app::Session;
-use render_worker::{RenderKind, RenderWorker};
+use render_worker::{RenderKind, RenderWorker, WorkerOutput};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 const ZOOM_MIN: f32 = 0.25;
 const ZOOM_MAX: f32 = 4.0;
@@ -81,6 +84,26 @@ const THUMBNAIL_SCALE: f64 = 0.15;
 /// ancienne), pas borné en Mo : suffisant, `THUMBNAIL_SCALE` gardant chaque
 /// texture petite.
 const THUMBNAIL_CACHE_CAPACITY: usize = 200;
+/// Pages gardées en cache de part et d'autre des lignes visibles du
+/// défilement continu (audit 2026-10-26 #17) — de quoi faire défiler d'une
+/// ou deux pages sans réafficher d'espace réservé, sans pour autant garder
+/// tout le document en textures.
+const CONTINUOUS_CACHE_MARGIN: usize = 2;
+/// Plafond mémoire du cache de textures du défilement continu (audit
+/// 2026-10-26 #17), en octets RGBA. Au fort zoom sur écran Retina, une seule
+/// page peut peser une centaine de Mo : au-delà du plafond, les pages hors
+/// écran les plus éloignées sont évincées d'abord ; les pages visibles ne
+/// le sont jamais (sinon elles clignoteraient en boucle).
+const CONTINUOUS_CACHE_MAX_BYTES: usize = 512 * 1024 * 1024;
+/// Thème appliqué au démarrage, partagé par le thème `egui` et l'apparence
+/// AppKit (audit 2026-10-26 #41 : les deux partaient d'états différents).
+const INITIAL_DARK_MODE: bool = true;
+/// Âge au-delà duquel un fichier temporaire d'impression est supprimé (audit
+/// 2026-10-26 #29) — largement de quoi laisser Aperçu ouvrir et imprimer le
+/// document avant qu'il disparaisse.
+const PRINT_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+/// Préfixe des fichiers temporaires d'impression, voir `print_temp_dir`.
+const PRINT_TEMP_PREFIX: &str = "papyruspdf_print_";
 /// Densité de rendu minimale (pixels bitmap par point PDF), indépendante de
 /// `ctx.pixels_per_point()`. Sur un écran externe non-Retina (souvent 1.0),
 /// se caler uniquement sur la densité de l'écran donne un rendu peu
@@ -377,6 +400,8 @@ fn main() -> eframe::Result<()> {
     // sans elle, `eframe` affiche l'icône Rust générique par défaut.
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../icons/icon_256.png"))
         .expect("icône embarquée invalide");
+    // Audit 2026-10-26 #29 : restes d'impressions de sessions précédentes.
+    prune_print_temp_files(&print_temp_dir(), SystemTime::now(), PRINT_TEMP_MAX_AGE);
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default().with_icon(icon),
@@ -386,7 +411,7 @@ fn main() -> eframe::Result<()> {
         "PapyrusPDF",
         options,
         Box::new(|cc| {
-            apply_theme(&cc.egui_ctx, true);
+            apply_theme(&cc.egui_ctx, INITIAL_DARK_MODE);
             let gpu = cc.wgpu_render_state.as_ref().map(|rs| {
                 pdf_render_gpu::GpuRenderer::from_shared(rs.device.clone(), rs.queue.clone())
             });
@@ -491,8 +516,21 @@ struct DocumentTab {
     /// (mode page unique) : une par page déjà rastérisée à l'échelle
     /// courante. Vidées quand le zoom ou la densité de pixels de l'écran
     /// change (voir `page_textures_zoom_key`).
+    ///
+    /// Bornées (audit 2026-10-26 #17) : seules les pages visibles et
+    /// `CONTINUOUS_CACHE_MARGIN` pages de part et d'autre sont gardées, dans
+    /// la limite de `CONTINUOUS_CACHE_MAX_BYTES` (voir
+    /// `continuous_pages_to_evict`).
     page_textures: HashMap<usize, egui::TextureHandle>,
     page_textures_zoom_key: Option<(u32, u32)>,
+    /// `scale_key` attendu pour les pages du défilement continu au zoom
+    /// courant : un résultat d'arrière-plan demandé à un autre zoom (arrivé
+    /// après un changement de zoom) est ignoré plutôt qu'affiché flou.
+    page_textures_scale_key: Option<u32>,
+    /// Lignes visibles du défilement continu à la dernière frame où il a été
+    /// affiché — sert à évincer `page_textures` et à ignorer les pages
+    /// rastérisées entre-temps qui sont déjà sorties de la fenêtre gardée.
+    continuous_visible_rows: Option<Range<usize>>,
     /// Page à faire défiler jusqu'à l'écran au prochain rendu du mode
     /// continu (navigation depuis la recherche/miniatures/signets/boutons) ;
     /// consommé (mis à `None`) une fois appliqué pour ne pas entraver le
@@ -582,6 +620,16 @@ struct DocumentTab {
     /// Fenêtre de saisie de mot de passe ouverte par `open_path` (#50,
     /// Sprint 58) — `None` si aucune. Voir `PasswordPrompt`.
     password_prompt: Option<PasswordPrompt>,
+    /// Mot de passe utilisateur avec lequel le document de cet onglet a été
+    /// ouvert (vide sinon) — à retransmettre au thread de rendu en
+    /// arrière-plan, qui reparse les octets chiffrés d'origine (audit
+    /// 2026-10-26 #31). Effacé (mis à zéro) à l'ouverture d'un autre fichier
+    /// et à la destruction de l'onglet.
+    document_password: Vec<u8>,
+    /// Échec d'ouverture du document par le thread de rendu en arrière-plan
+    /// (audit 2026-10-26 #31) — affiché dans le panneau de miniatures et en
+    /// défilement continu au lieu de les laisser vides sans explication.
+    background_error: Option<String>,
     /// Dernier décalage de défilement connu de la `ScrollArea` de la page
     /// unique (Sprint 21, #9 — pincement centré sur le curseur) — mis à jour
     /// à chaque frame depuis `ScrollAreaOutput::state.offset`, réutilisé au
@@ -597,10 +645,6 @@ struct DocumentTab {
     /// par un pincement, consommé par `ScrollArea::scroll_offset` avant le
     /// prochain rendu).
     pending_scroll_offset: Option<egui::Vec2>,
-    /// Compteur d'impressions demandées dans cet onglet (Sprint 21, #48) —
-    /// sert uniquement à donner un nom de fichier temporaire unique par
-    /// impression, voir `print_document`.
-    print_requests: u64,
     /// Thread de rendu en arrière-plan (Sprint 21, #20) — miniatures et
     /// pages du défilement continu, voir `render_worker`. Un par onglet :
     /// chaque `DocumentTab` a son propre document, indépendant des autres.
@@ -623,6 +667,13 @@ struct DocumentTab {
     /// `GpuRenderer` ne fait que partager des `Arc`, un clone est donc bon
     /// marché.
     gpu: Option<pdf_render_gpu::GpuRenderer>,
+}
+
+impl Drop for DocumentTab {
+    fn drop(&mut self) {
+        // Ne laisse pas traîner le mot de passe en mémoire libérée.
+        self.document_password.fill(0);
+    }
 }
 
 impl DocumentTab {
@@ -653,6 +704,8 @@ impl DocumentTab {
             continuous_scroll: false,
             page_textures: HashMap::new(),
             page_textures_zoom_key: None,
+            page_textures_scale_key: None,
+            continuous_visible_rows: None,
             scroll_to_page: None,
             selection_page: None,
             selection_anchor: None,
@@ -681,7 +734,8 @@ impl DocumentTab {
             last_scroll_offset: egui::Vec2::ZERO,
             last_scroll_viewport: None,
             pending_scroll_offset: None,
-            print_requests: 0,
+            document_password: Vec::new(),
+            background_error: None,
             render_worker: RenderWorker::spawn(),
             render_generation: 0,
             background_requested: HashSet::new(),
@@ -738,6 +792,11 @@ impl DocumentTab {
         self.thumbnail_selection.clear();
         self.page_textures.clear();
         self.page_textures_zoom_key = None;
+        self.page_textures_scale_key = None;
+        self.continuous_visible_rows = None;
+        self.document_password.fill(0);
+        self.document_password.clear();
+        self.background_error = None;
         self.scroll_to_page = None;
         self.selection_page = None;
         self.selection_anchor = None;
@@ -900,15 +959,18 @@ impl DocumentTab {
     }
 
     /// "Fichier > Imprimer…" (`⌘P`, Sprint 21, #48) : écrit le document
-    /// courant (éditions en attente incluses, `Session::current_bytes`) dans
-    /// un fichier temporaire, puis délègue l'impression à Aperçu via
-    /// AppleScript (`osascript`) — donne gratuitement l'aperçu et la
-    /// sélection de pages du système, sans construire un pipeline
-    /// `NSPrintOperation` maison (cette app n'a pas de vraie `NSView` de
-    /// contenu, tout passe par une texture `egui`/`wgpu`). Le fichier
-    /// temporaire n'est jamais nettoyé explicitement : `TMPDIR` est vidé par
-    /// le système, et Aperçu garde le descripteur ouvert le temps de
-    /// l'utiliser.
+    /// courant (éditions en attente incluses) dans un fichier temporaire et
+    /// le confie à Aperçu via AppleScript (`osascript`) — donne gratuitement
+    /// l'aperçu et la sélection de pages du système, sans construire un
+    /// pipeline `NSPrintOperation` maison (cette app n'a pas de vraie
+    /// `NSView` de contenu, tout passe par une texture `egui`/`wgpu`).
+    ///
+    /// Audit 2026-10-26 #29 : nom unique pour tout le processus (compteur
+    /// global, plus par onglet) et création exclusive (`create_new`), donc
+    /// deux impressions ne s'écrasent jamais ; les fichiers de plus de
+    /// `PRINT_TEMP_MAX_AGE` sont supprimés à chaque impression et au
+    /// démarrage ; le chemin est échappé dans le littéral AppleScript, et le
+    /// processus `osascript` est attendu (pas de zombie).
     fn print_document(&mut self) {
         let Some(session) = &self.session else {
             self.error = Some("Aucun document ouvert à imprimer.".to_string());
@@ -921,38 +983,41 @@ impl DocumentTab {
                 return;
             }
         };
-        let temp_path = std::env::temp_dir().join(format!(
-            "papyruspdf_print_{}_{}.pdf",
-            std::process::id(),
-            self.print_request_count()
-        ));
-        if let Err(e) = std::fs::write(&temp_path, bytes) {
-            self.error = Some(format!("Impossible de préparer l'impression : {e}"));
-            return;
-        }
-        let path_str = temp_path.display().to_string();
+        let dir = print_temp_dir();
+        prune_print_temp_files(&dir, SystemTime::now(), PRINT_TEMP_MAX_AGE);
+        let temp_path = match write_print_temp_file(&dir, &bytes) {
+            Ok(path) => path,
+            Err(e) => {
+                self.error = Some(format!("Impossible de préparer l'impression : {e}"));
+                return;
+            }
+        };
+        let path_literal = applescript_string_literal(&temp_path.display().to_string());
         let script = format!(
             "tell application \"Preview\"\n\
              activate\n\
-             open POSIX file \"{path_str}\"\n\
-             print (POSIX file \"{path_str}\") with properties {{print dialog:true}}\n\
+             open POSIX file {path_literal}\n\
+             print (POSIX file {path_literal}) with properties {{print dialog:true}}\n\
              end tell"
         );
-        if let Err(e) = std::process::Command::new("osascript")
+        match std::process::Command::new("osascript")
             .arg("-e")
             .arg(script)
             .spawn()
         {
-            self.error = Some(format!("Impossible de lancer l'impression : {e}"));
+            Ok(mut child) => {
+                // Récolte le processus quand il se termine, sans bloquer
+                // l'UI (le dialogue d'impression d'Aperçu peut rester
+                // ouvert longtemps).
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&temp_path);
+                self.error = Some(format!("Impossible de lancer l'impression : {e}"));
+            }
         }
-    }
-
-    /// Suffixe unique pour le nom du fichier temporaire d'impression — sinon
-    /// deux impressions successives dans le même onglet réutiliseraient le
-    /// même chemin, d'où un fichier périmé si Aperçu l'a encore ouvert.
-    fn print_request_count(&mut self) -> u64 {
-        self.print_requests += 1;
-        self.print_requests
     }
 
     /// Défait la dernière opération d'édition et invalide tout ce qui
@@ -1514,28 +1579,39 @@ impl DocumentTab {
         }
 
         if submit {
-            match Session::open_with_password(&path, input.as_bytes()) {
-                Ok(mut session) => {
-                    if let Some(gpu) = &self.gpu {
-                        session.set_gpu_renderer(gpu.clone());
-                    }
-                    self.session = Some(session);
-                    self.password_prompt = None;
-                    self.refresh_render_worker_document();
-                }
-                Err(pdf_app::SessionOpenError::IncorrectPassword) => {
-                    if let Some(prompt) = &mut self.password_prompt {
-                        prompt.error = Some("Mot de passe incorrect.".to_string());
-                    }
-                }
-                Err(e) => {
-                    self.error = Some(format!("Impossible d'ouvrir le fichier : {e}"));
-                    self.password_prompt = None;
-                }
-            }
+            self.submit_password(&path, &input);
         }
         if cancel {
             self.password_prompt = None;
+        }
+    }
+
+    /// Bouton "Ouvrir" de `show_password_prompt` : rouvre `path` avec
+    /// `input` comme mot de passe utilisateur.
+    fn submit_password(&mut self, path: &Path, input: &str) {
+        match Session::open_with_password(path, input.as_bytes()) {
+            Ok(mut session) => {
+                if let Some(gpu) = &self.gpu {
+                    session.set_gpu_renderer(gpu.clone());
+                }
+                self.session = Some(session);
+                self.password_prompt = None;
+                // Audit 2026-10-26 #31 : le thread de rendu en
+                // arrière-plan reparse les octets chiffrés et a besoin
+                // du même mot de passe.
+                self.document_password.fill(0);
+                self.document_password = input.as_bytes().to_vec();
+                self.refresh_render_worker_document();
+            }
+            Err(pdf_app::SessionOpenError::IncorrectPassword) => {
+                if let Some(prompt) = &mut self.password_prompt {
+                    prompt.error = Some("Mot de passe incorrect.".to_string());
+                }
+            }
+            Err(e) => {
+                self.error = Some(format!("Impossible d'ouvrir le fichier : {e}"));
+                self.password_prompt = None;
+            }
         }
     }
 
@@ -1702,10 +1778,19 @@ impl DocumentTab {
     fn refresh_render_worker_document(&mut self) {
         self.render_generation += 1;
         self.background_requested.clear();
+        self.background_error = None;
         if let Some(session) = &self.session {
-            if let Ok(bytes) = session.current_bytes() {
-                self.render_worker
-                    .set_document(bytes, self.render_generation);
+            match session.current_bytes() {
+                Ok(bytes) => self.render_worker.set_document(
+                    bytes,
+                    self.document_password.clone(),
+                    self.render_generation,
+                ),
+                Err(e) => {
+                    self.background_error = Some(format!(
+                        "Miniatures et défilement continu indisponibles : {e}"
+                    ))
+                }
             }
         }
     }
@@ -1717,9 +1802,40 @@ impl DocumentTab {
     /// Ignore silencieusement tout résultat d'une génération périmée (déjà
     /// remplacée par une édition depuis l'envoi de la requête).
     fn drain_background_renders(&mut self, ctx: &egui::Context) {
-        for page in self.render_worker.drain_results() {
+        for output in self.render_worker.drain_results() {
+            let page = match output {
+                WorkerOutput::Page(page) => page,
+                WorkerOutput::DocumentFailed {
+                    generation,
+                    message,
+                } => {
+                    if generation == self.render_generation {
+                        self.background_error = Some(format!(
+                            "Miniatures et défilement continu indisponibles : {message}"
+                        ));
+                    }
+                    continue;
+                }
+            };
             if page.generation != self.render_generation {
                 continue;
+            }
+            if page.kind == RenderKind::ContinuousPage {
+                let key = (RenderKind::ContinuousPage, page.page_index, page.scale_key);
+                // Audit 2026-10-26 #17 : une page rendue à un autre zoom, ou
+                // déjà sortie de la fenêtre gardée pendant qu'elle était
+                // rastérisée (défilement rapide), n'est même pas chargée en
+                // texture ; sa requête est oubliée pour pouvoir être
+                // renvoyée si elle redevient visible.
+                let wrong_scale = self.page_textures_scale_key != Some(page.scale_key);
+                let outside_window = self.continuous_visible_rows.as_ref().is_some_and(|rows| {
+                    !continuous_cache_window(rows, CONTINUOUS_CACHE_MARGIN)
+                        .contains(&page.page_index)
+                });
+                if wrong_scale || outside_window {
+                    self.background_requested.remove(&key);
+                    continue;
+                }
             }
             let image = egui::ColorImage::from_rgba_unmultiplied(
                 [page.width as usize, page.height as usize],
@@ -1737,6 +1853,12 @@ impl DocumentTab {
                         while self.thumbnail_order.len() > THUMBNAIL_CACHE_CAPACITY {
                             if let Some(oldest) = self.thumbnail_order.pop_front() {
                                 self.thumbnails.remove(&oldest);
+                                // Sinon la clé restée dans `background_requested`
+                                // empêchait de redemander cette miniature une
+                                // fois revenue à l'écran.
+                                self.background_requested.retain(|(kind, index, _)| {
+                                    !(*kind == RenderKind::Thumbnail && *index == oldest)
+                                });
                             }
                         }
                     }
@@ -1746,6 +1868,40 @@ impl DocumentTab {
                 }
             }
         }
+        self.evict_continuous_pages();
+    }
+
+    /// Applique `continuous_pages_to_evict` à `page_textures` (audit
+    /// 2026-10-26 #17), et oublie les requêtes correspondantes pour qu'une
+    /// page évincée soit redemandée si elle redevient visible.
+    fn evict_continuous_pages(&mut self) {
+        let Some(visible) = self.continuous_visible_rows.clone() else {
+            return;
+        };
+        let cached: Vec<(usize, usize)> = self
+            .page_textures
+            .iter()
+            .map(|(&index, texture)| {
+                let [w, h] = texture.size();
+                (index, w.saturating_mul(h).saturating_mul(4))
+            })
+            .collect();
+        let evicted = continuous_pages_to_evict(
+            &cached,
+            &visible,
+            CONTINUOUS_CACHE_MARGIN,
+            CONTINUOUS_CACHE_MAX_BYTES,
+        );
+        if evicted.is_empty() {
+            return;
+        }
+        for index in &evicted {
+            self.page_textures.remove(index);
+        }
+        let evicted: HashSet<usize> = evicted.into_iter().collect();
+        self.background_requested.retain(|(kind, index, _)| {
+            !(*kind == RenderKind::ContinuousPage && evicted.contains(index))
+        });
     }
 
     /// Lance une recherche plein document et saute directement à la première
@@ -2094,6 +2250,14 @@ impl DocumentTab {
                     self.extract_selection_dialog();
                 }
                 ui.separator();
+
+                // Audit 2026-10-26 #31 : le thread de rendu n'a pas pu
+                // ouvrir le document — le dire plutôt que d'afficher une
+                // liste vide indéfiniment.
+                if let Some(message) = &self.background_error {
+                    ui.colored_label(theme::DANGER, message);
+                    return;
+                }
 
                 // AUDIT_FIXES_2026-09-03.md #13 : `show_rows` plutôt qu'un
                 // simple `for index in 0..page_count` dans une
@@ -2576,12 +2740,24 @@ impl DocumentTab {
         let pixel_ratio = render_density(ctx);
         let zoom_key = (self.zoom * 1000.0).round() as u32;
         let pixel_ratio_key = (pixel_ratio * 1000.0).round() as u32;
+        let zoom = self.zoom as f64;
+        let scale = zoom * pixel_ratio as f64;
+        let scale_key = (scale * 1000.0).round() as u32;
         if self.page_textures_zoom_key != Some((zoom_key, pixel_ratio_key)) {
             self.page_textures.clear();
             self.page_textures_zoom_key = Some((zoom_key, pixel_ratio_key));
+            // Les requêtes encore en vol à l'ancien zoom seront ignorées à
+            // leur arrivée (`drain_background_renders`) : inutile de les
+            // garder comme "déjà demandées".
+            self.background_requested
+                .retain(|(kind, ..)| *kind != RenderKind::ContinuousPage);
         }
+        self.page_textures_scale_key = Some(scale_key);
 
-        let zoom = self.zoom as f64;
+        if let Some(message) = &self.background_error {
+            ui.colored_label(theme::DANGER, message);
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -2615,11 +2791,11 @@ impl DocumentTab {
         let background_requested = &mut self.background_requested;
         let render_worker = &self.render_worker;
         let render_generation = self.render_generation;
+        let mut visible_rows = None;
         scroll_area.show_rows(ui, row_height, page_count, |ui, row_range| {
+            visible_rows = Some(row_range.clone());
             for index in row_range {
                 if !page_textures.contains_key(&index) {
-                    let scale = zoom * pixel_ratio as f64;
-                    let scale_key = (scale * 1000.0).round() as u32;
                     let key = (RenderKind::ContinuousPage, index, scale_key);
                     if background_requested.insert(key) {
                         render_worker.request_render(
@@ -2642,6 +2818,12 @@ impl DocumentTab {
                 ui.add_space(8.0);
             }
         });
+        // Audit 2026-10-26 #17 : évince tout ce qui est loin des lignes
+        // visibles de cette frame (voir `continuous_pages_to_evict`).
+        if visible_rows.is_some() {
+            self.continuous_visible_rows = visible_rows;
+            self.evict_continuous_pages();
+        }
     }
 
     /// Cœur du rendu de cet onglet pour la frame courante — tout ce que
@@ -3269,6 +3451,165 @@ impl DocumentTab {
 /// niveau de profondeur. Les entrées sans page résolue (voir
 /// `pdf_app::OutlineItem::page_index`, ex. destination nommée non gérée)
 /// restent affichées mais ne naviguent nulle part au clic.
+/// Lignes du défilement continu dont la texture est gardée en cache : les
+/// lignes visibles, plus `margin` de part et d'autre (audit 2026-10-26 #17).
+fn continuous_cache_window(visible: &Range<usize>, margin: usize) -> Range<usize> {
+    visible.start.saturating_sub(margin)..visible.end.saturating_add(margin)
+}
+
+/// Pages du cache du défilement continu à évincer (audit 2026-10-26 #17) —
+/// `cached` liste `(indice de page, taille en octets)`. Évince d'abord tout
+/// ce qui sort de `continuous_cache_window(visible, margin)`, puis, tant que
+/// le total dépasse `max_bytes`, les pages hors écran les plus éloignées des
+/// lignes visibles. Une page visible n'est jamais évincée, même au-delà du
+/// plafond : elle serait aussitôt redemandée, d'où un clignotement sans fin.
+fn continuous_pages_to_evict(
+    cached: &[(usize, usize)],
+    visible: &Range<usize>,
+    margin: usize,
+    max_bytes: usize,
+) -> Vec<usize> {
+    let window = continuous_cache_window(visible, margin);
+    let mut evicted = Vec::new();
+    let mut kept: Vec<(usize, usize)> = Vec::new();
+    for &(index, bytes) in cached {
+        if window.contains(&index) {
+            kept.push((index, bytes));
+        } else {
+            evicted.push(index);
+        }
+    }
+    let distance = |index: usize| {
+        if index < visible.start {
+            visible.start - index
+        } else {
+            (index + 1).saturating_sub(visible.end)
+        }
+    };
+    // Les plus éloignées en tête ; à distance égale, ordre stable par indice.
+    kept.sort_by_key(|&(index, _)| (std::cmp::Reverse(distance(index)), index));
+    let mut total: usize = kept.iter().map(|&(_, bytes)| bytes).sum();
+    for &(index, bytes) in &kept {
+        if total <= max_bytes {
+            break;
+        }
+        if visible.contains(&index) {
+            continue;
+        }
+        evicted.push(index);
+        total -= bytes;
+    }
+    evicted
+}
+
+/// Numéro de séquence des impressions, global au processus (audit
+/// 2026-10-26 #29) — l'ancien compteur par onglet donnait le même nom de
+/// fichier à la première impression de chaque onglet.
+static PRINT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Dossier des fichiers temporaires d'impression : un sous-dossier dédié de
+/// `$TMPDIR` (propre à l'utilisateur sur macOS), pour ne lister et ne
+/// supprimer que nos propres fichiers.
+fn print_temp_dir() -> PathBuf {
+    std::env::temp_dir().join("papyruspdf-print")
+}
+
+/// Nom du fichier temporaire de la `sequence`-ième impression du processus
+/// `pid`.
+fn print_temp_file_name(pid: u32, sequence: u64) -> String {
+    format!("{PRINT_TEMP_PREFIX}{pid}_{sequence}.pdf")
+}
+
+/// Écrit `bytes` dans un nouveau fichier temporaire d'impression de `dir` et
+/// renvoie son chemin. Création exclusive (`create_new`) : un nom déjà pris
+/// (reste d'un ancien processus de même PID) n'est jamais écrasé, on passe
+/// au numéro suivant.
+fn write_print_temp_file(dir: &Path, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir)?;
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let sequence = PRINT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+        let path = dir.join(print_temp_file_name(pid, sequence));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(e);
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "aucun nom de fichier temporaire d'impression disponible",
+    ))
+}
+
+/// Fichiers d'impression de `entries` (`(chemin, date de modification)`)
+/// à supprimer : ceux qui portent notre préfixe et ont plus de `max_age`.
+fn stale_print_files(
+    entries: &[(PathBuf, SystemTime)],
+    now: SystemTime,
+    max_age: std::time::Duration,
+) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|(path, _)| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(PRINT_TEMP_PREFIX) && name.ends_with(".pdf"))
+        })
+        .filter(|(_, modified)| now.duration_since(*modified).is_ok_and(|age| age > max_age))
+        .map(|(path, _)| path.clone())
+        .collect()
+}
+
+/// Supprime les fichiers d'impression de `dir` plus vieux que `max_age`
+/// (audit 2026-10-26 #29) — au démarrage et avant chaque impression. Les
+/// erreurs sont ignorées : le nettoyage ne doit jamais empêcher d'imprimer.
+fn prune_print_temp_files(dir: &Path, now: SystemTime, max_age: std::time::Duration) {
+    let Ok(read_dir) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let entries: Vec<(PathBuf, SystemTime)> = read_dir
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            Some((entry.path(), metadata.modified().ok()?))
+        })
+        .collect();
+    for path in stale_print_files(&entries, now, max_age) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Littéral de chaîne AppleScript (guillemets compris) pour `text` : `\` et
+/// `"` échappés (audit 2026-10-26 #29 — le chemin était interpolé brut).
+fn applescript_string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        if c == '\\' || c == '"' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
+}
+
 fn render_outline_items(
     ui: &mut egui::Ui,
     items: &[pdf_app::OutlineItem],
@@ -3645,6 +3986,9 @@ struct ViewerApp {
     /// Voir `PendingClose` — `None` la plupart du temps, tant qu'aucune
     /// fermeture ne bute sur des éditions non enregistrées.
     pending_close: Option<PendingClose>,
+    /// Thème courant (audit 2026-10-26 #41) — seule source de vérité pour le
+    /// thème `egui` et l'apparence AppKit, voir `toggle_dark_mode`.
+    dark_mode: bool,
 }
 
 impl ViewerApp {
@@ -3656,7 +4000,31 @@ impl ViewerApp {
             #[cfg(target_os = "macos")]
             native_menu: None,
             pending_close: None,
+            dark_mode: INITIAL_DARK_MODE,
         }
+    }
+
+    /// "Affichage > Basculer le mode sombre" : bascule `dark_mode` et
+    /// l'applique au thème `egui` et, sur macOS, à l'apparence AppKit.
+    fn toggle_dark_mode(&mut self, ctx: &egui::Context) {
+        self.dark_mode = !self.dark_mode;
+        apply_theme(ctx, self.dark_mode);
+        #[cfg(target_os = "macos")]
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            native_menu::set_dark_mode(mtm, self.dark_mode);
+        }
+    }
+
+    /// Demande de fermeture de la fenêtre (bouton rouge, `⇧⌘W`) : renvoie
+    /// `true` s'il faut l'annuler (`ViewportCommand::CancelClose`).
+    ///
+    /// Audit 2026-10-26 #16 : `eframe` ferme la fenêtre à **chaque** demande
+    /// qui n'est pas suivie d'un `CancelClose` dans la même frame — y
+    /// compris quand la modale « non enregistré » est déjà affichée (⌘Q puis
+    /// bouton rouge). Il faut donc annuler aussi dans ce cas, pas seulement
+    /// quand `request_quit` ouvre une nouvelle file de confirmations.
+    fn should_cancel_close_request(&mut self) -> bool {
+        self.pending_close.is_some() || !self.request_quit()
     }
 
     /// Ouvre `path` dans un **nouvel** onglet et le rend actif — jamais dans
@@ -3907,7 +4275,10 @@ impl eframe::App for ViewerApp {
         #[cfg(target_os = "macos")]
         if self.native_menu.is_none() {
             if let Some(mtm) = objc2::MainThreadMarker::new() {
-                self.native_menu = Some(NativeMenu::install(mtm));
+                let repaint_ctx = ctx.clone();
+                self.native_menu = Some(NativeMenu::install(mtm, self.dark_mode, move || {
+                    repaint_ctx.request_repaint()
+                }));
             }
         }
 
@@ -3920,8 +4291,14 @@ impl eframe::App for ViewerApp {
         // il n'y a pas de menu natif : ouverture/enregistrement/impression
         // restent accessibles via la barre d'outils `egui`.
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &self.native_menu {
-            for cmd in menu.drain_commands() {
+        let commands = self
+            .native_menu
+            .as_ref()
+            .map(NativeMenu::drain_commands)
+            .unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        {
+            for cmd in commands {
                 match cmd {
                     MenuCommand::OpenDocument => {
                         if let Some(path) = rfd::FileDialog::new()
@@ -3933,12 +4310,7 @@ impl eframe::App for ViewerApp {
                     }
                     MenuCommand::CloseTab => self.close_active_tab(),
                     MenuCommand::ExportCopyAs => self.tabs[self.active].export_copy_as(),
-                    MenuCommand::ToggleDarkMode => {
-                        if let Some(mtm) = objc2::MainThreadMarker::new() {
-                            let dark = native_menu::toggle_dark_mode(mtm);
-                            apply_theme(ctx, dark);
-                        }
-                    }
+                    MenuCommand::ToggleDarkMode => self.toggle_dark_mode(ctx),
                     MenuCommand::Save => self.tabs[self.active].save_in_place(),
                     MenuCommand::Undo => self.tabs[self.active].undo_edit(),
                     MenuCommand::Redo => self.tabs[self.active].redo_edit(),
@@ -3966,10 +4338,9 @@ impl eframe::App for ViewerApp {
         // demandée par l'OS est laissée suivre son cours normalement — pas
         // besoin de `CancelClose`, ni de `std::process::exit` (la fenêtre se
         // ferme d'elle-même).
-        if ctx.input(|i| i.viewport().close_requested())
-            && self.pending_close.is_none()
-            && !self.request_quit()
-        {
+        // Audit 2026-10-26 #16 : annuler aussi quand une confirmation est
+        // déjà en cours, voir `should_cancel_close_request`.
+        if ctx.input(|i| i.viewport().close_requested()) && self.should_cancel_close_request() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
 
@@ -3990,6 +4361,13 @@ impl eframe::App for ViewerApp {
         }
 
         self.show_pending_close_modal(ctx);
+
+        // Audit 2026-10-26 #30 : `applicationShouldTerminate:` (Dock,
+        // déconnexion) répond hors de toute frame et a besoin de savoir s'il
+        // y a quelque chose à protéger — mis à jour en fin de frame, après
+        // les éditions éventuelles de celle-ci.
+        #[cfg(target_os = "macos")]
+        native_menu::set_has_unsaved_changes(self.tabs.iter().any(DocumentTab::is_dirty));
     }
 }
 
@@ -4199,5 +4577,273 @@ mod layout_tests {
             "expected only the visible rows to be requested, got {thumbnail_requests} \
              thumbnail render requests for a 60-page document"
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_2026_10_26_tests {
+    use super::*;
+    use std::time::Duration;
+
+    const MIB: usize = 1024 * 1024;
+
+    fn sorted(mut v: Vec<usize>) -> Vec<usize> {
+        v.sort_unstable();
+        v
+    }
+
+    /// #17 : tout ce qui sort de la fenêtre « visibles ± marge » est évincé.
+    #[test]
+    fn continuous_cache_evicts_pages_outside_the_window() {
+        let cached: Vec<(usize, usize)> = (0..1000).map(|i| (i, MIB)).collect();
+        let evicted = continuous_pages_to_evict(&cached, &(500..502), 2, usize::MAX);
+        assert_eq!(evicted.len(), 1000 - 6);
+        let kept: Vec<usize> = (0..1000).filter(|i| !evicted.contains(i)).collect();
+        assert_eq!(kept, vec![498, 499, 500, 501, 502, 503]);
+    }
+
+    /// #17 : sur l'onglet lui-même, l'éviction retire les textures hors
+    /// fenêtre et oublie leurs requêtes (pour pouvoir les redemander).
+    #[test]
+    fn tab_evicts_continuous_textures_and_forgets_their_requests() {
+        let ctx = egui::Context::default();
+        let mut tab = DocumentTab::new(None, None);
+        for index in 0..60 {
+            let image = egui::ColorImage::new([2, 2], egui::Color32::WHITE);
+            let texture = ctx.load_texture(format!("t{index}"), image, Default::default());
+            tab.page_textures.insert(index, texture);
+            tab.background_requested
+                .insert((RenderKind::ContinuousPage, index, 1000));
+        }
+        tab.background_requested
+            .insert((RenderKind::Thumbnail, 0, 150));
+        tab.continuous_visible_rows = Some(30..32);
+        tab.evict_continuous_pages();
+
+        let kept = sorted(tab.page_textures.keys().copied().collect());
+        assert_eq!(kept, (28..34).collect::<Vec<_>>());
+        let still_requested = sorted(
+            tab.background_requested
+                .iter()
+                .filter(|(kind, ..)| *kind == RenderKind::ContinuousPage)
+                .map(|&(_, index, _)| index)
+                .collect(),
+        );
+        assert_eq!(still_requested, kept);
+        assert!(tab
+            .background_requested
+            .contains(&(RenderKind::Thumbnail, 0, 150)));
+    }
+
+    #[test]
+    fn continuous_cache_window_saturates_at_the_start() {
+        assert_eq!(continuous_cache_window(&(0..3), 2), 0..5);
+        assert_eq!(continuous_cache_window(&(1..2), 5), 0..7);
+    }
+
+    /// #17 : au-delà du plafond en octets, les pages hors écran les plus
+    /// éloignées partent d'abord.
+    #[test]
+    fn continuous_cache_byte_cap_evicts_farthest_offscreen_pages_first() {
+        let cached: Vec<(usize, usize)> = (8..=13).map(|i| (i, 100 * MIB)).collect();
+        // Visibles 10..12 (deux pages), fenêtre 8..14 : 600 Mo en cache,
+        // plafond 350 Mo -> il faut en retirer trois, 8 et 13 (distance 2)
+        // puis 9 (distance 1, plus petit indice d'abord à distance égale).
+        let evicted = continuous_pages_to_evict(&cached, &(10..12), 2, 350 * MIB);
+        assert_eq!(sorted(evicted), vec![8, 9, 13]);
+    }
+
+    /// #17 : une page visible n'est jamais évincée, même au-delà du plafond.
+    #[test]
+    fn continuous_cache_never_evicts_visible_pages() {
+        let cached = vec![(4, 400 * MIB), (5, 400 * MIB), (6, 10 * MIB)];
+        let evicted = continuous_pages_to_evict(&cached, &(4..6), 1, 100 * MIB);
+        assert_eq!(evicted, vec![6]);
+    }
+
+    #[test]
+    fn continuous_cache_keeps_everything_under_the_cap() {
+        let cached = vec![(3, MIB), (4, MIB), (5, MIB)];
+        assert!(continuous_pages_to_evict(&cached, &(4..5), 1, 10 * MIB).is_empty());
+    }
+
+    /// #29 : deux impressions (même depuis deux onglets) n'obtiennent jamais
+    /// le même fichier, et aucun fichier existant n'est écrasé.
+    #[test]
+    fn print_temp_files_are_unique_and_never_overwrite() {
+        let dir = std::env::temp_dir().join(format!(
+            "papyruspdf-print-test-unique-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Fichier déjà présent au prochain nom (reste d'un ancien processus
+        // de même PID) : il doit être sauté, pas écrasé.
+        std::fs::create_dir_all(&dir).unwrap();
+        let next = PRINT_SEQUENCE.load(Ordering::Relaxed) + 1;
+        let squatted = dir.join(print_temp_file_name(std::process::id(), next));
+        std::fs::write(&squatted, b"old").unwrap();
+
+        let a = write_print_temp_file(&dir, b"tab A").unwrap();
+        let b = write_print_temp_file(&dir, b"tab B").unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, squatted);
+        assert_eq!(std::fs::read(&a).unwrap(), b"tab A");
+        assert_eq!(std::fs::read(&b).unwrap(), b"tab B");
+        assert_eq!(std::fs::read(&squatted).unwrap(), b"old");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stale_print_files_only_selects_old_files_with_our_prefix() {
+        let now = SystemTime::now();
+        let old = now - Duration::from_secs(2 * 3600);
+        let recent = now - Duration::from_secs(60);
+        let entries = vec![
+            (PathBuf::from("/t/papyruspdf_print_1_1.pdf"), old),
+            (PathBuf::from("/t/papyruspdf_print_1_2.pdf"), recent),
+            (PathBuf::from("/t/someone_else.pdf"), old),
+            (PathBuf::from("/t/papyruspdf_print_notes.txt"), old),
+        ];
+        assert_eq!(
+            stale_print_files(&entries, now, Duration::from_secs(3600)),
+            vec![PathBuf::from("/t/papyruspdf_print_1_1.pdf")]
+        );
+    }
+
+    /// #29 : nettoyage réel sur disque.
+    #[test]
+    fn prune_print_temp_files_removes_only_stale_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "papyruspdf-print-test-prune-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stale = dir.join(print_temp_file_name(1, 1));
+        let fresh = dir.join(print_temp_file_name(1, 2));
+        let foreign = dir.join("keep_me.pdf");
+        for path in [&stale, &fresh, &foreign] {
+            std::fs::write(path, b"x").unwrap();
+        }
+        let two_hours_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+        for path in [&stale, &foreign] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(two_hours_ago)
+                .unwrap();
+        }
+        prune_print_temp_files(&dir, SystemTime::now(), PRINT_TEMP_MAX_AGE);
+        assert!(!stale.exists());
+        assert!(fresh.exists());
+        assert!(foreign.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn applescript_literal_escapes_backslashes_and_quotes() {
+        assert_eq!(applescript_string_literal("/tmp/a.pdf"), "\"/tmp/a.pdf\"");
+        assert_eq!(
+            applescript_string_literal(r#"/tmp/x" & do shell script "rm\"#),
+            r#""/tmp/x\" & do shell script \"rm\\""#
+        );
+    }
+
+    /// #41 : le thème `egui` appliqué au démarrage et l'état de bascule
+    /// partent du même mode, donc le premier clic change vraiment le thème.
+    #[test]
+    fn first_dark_mode_toggle_changes_the_theme() {
+        let ctx = egui::Context::default();
+        apply_theme(&ctx, INITIAL_DARK_MODE);
+        let mut app = ViewerApp::new(None, None);
+        assert_eq!(app.dark_mode, INITIAL_DARK_MODE);
+        assert_eq!(ctx.style().visuals.dark_mode, INITIAL_DARK_MODE);
+
+        app.toggle_dark_mode(&ctx);
+        assert_eq!(app.dark_mode, !INITIAL_DARK_MODE);
+        assert_eq!(ctx.style().visuals.dark_mode, !INITIAL_DARK_MODE);
+
+        app.toggle_dark_mode(&ctx);
+        assert_eq!(ctx.style().visuals.dark_mode, INITIAL_DARK_MODE);
+    }
+
+    /// #16 : une demande de fermeture de fenêtre pendant que la modale
+    /// « non enregistré » est affichée doit être annulée, et ne pas
+    /// remplacer la file de confirmations en cours.
+    #[test]
+    fn close_request_is_cancelled_while_the_unsaved_modal_is_open() {
+        let mut app = ViewerApp::new(None, None);
+        app.pending_close = Some(PendingClose::Quit(vec![0]));
+        assert!(app.should_cancel_close_request());
+        assert!(matches!(app.pending_close, Some(PendingClose::Quit(ref q)) if q == &[0]));
+
+        app.pending_close = Some(PendingClose::Tab(0));
+        assert!(app.should_cancel_close_request());
+        assert!(matches!(app.pending_close, Some(PendingClose::Tab(0))));
+    }
+
+    /// Attend (au plus 20 s) qu'une sortie du thread de rendu de `tab`
+    /// soit traitée par `drain_background_renders`.
+    fn drain_until(
+        tab: &mut DocumentTab,
+        ctx: &egui::Context,
+        done: impl Fn(&DocumentTab) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !done(tab) && std::time::Instant::now() < deadline {
+            tab.drain_background_renders(ctx);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// #31 : un PDF chiffré ouvert avec son mot de passe produit bien des
+    /// miniatures (le mot de passe est transmis au thread de rendu).
+    #[test]
+    fn encrypted_document_thumbnails_render_after_password_entry() {
+        let ctx = egui::Context::default();
+        let fixture = Path::new("../pdf-core/tests/fixtures/encrypted_user_password.pdf");
+        let mut tab = DocumentTab::new(Some(fixture.to_path_buf()), None);
+        assert!(tab.session.is_none());
+        assert!(tab.password_prompt.is_some());
+
+        tab.submit_password(fixture, "secret123");
+        assert!(tab.session.is_some());
+        assert!(tab.ensure_thumbnail(0, &ctx).is_none());
+        drain_until(&mut tab, &ctx, |tab| {
+            tab.thumbnails.contains_key(&0) || tab.background_error.is_some()
+        });
+        assert_eq!(tab.background_error, None);
+        assert!(tab.thumbnails.contains_key(&0));
+
+        // Ouvrir un autre fichier efface le mot de passe gardé.
+        tab.open_path(PathBuf::from(
+            "../pdf-core/tests/fixtures/large_60_pages.pdf",
+        ));
+        assert!(tab.document_password.is_empty());
+    }
+
+    /// #31 : si le thread de rendu ne peut pas ouvrir le document, l'onglet
+    /// l'apprend et l'affiche au lieu d'une liste vide sans fin.
+    #[test]
+    fn background_open_failure_is_reported_to_the_tab() {
+        let ctx = egui::Context::default();
+        let fixture = Path::new("../pdf-core/tests/fixtures/encrypted_user_password.pdf");
+        let mut tab = DocumentTab::new(None, None);
+        tab.submit_password(fixture, "secret123");
+        assert!(tab.session.is_some());
+        // Simule l'ancien comportement : octets envoyés sans le mot de passe.
+        tab.document_password.clear();
+        tab.refresh_render_worker_document();
+        drain_until(&mut tab, &ctx, |tab| tab.background_error.is_some());
+        assert!(tab.background_error.is_some());
+    }
+
+    /// Sans édition en attente, la fenêtre se ferme normalement.
+    #[test]
+    fn close_request_proceeds_without_unsaved_changes() {
+        let mut app = ViewerApp::new(None, None);
+        assert!(!app.should_cancel_close_request());
+        assert!(app.pending_close.is_none());
     }
 }

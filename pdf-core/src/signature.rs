@@ -49,13 +49,15 @@ use crate::object::Object;
 use cms::cert::x509::der::{Decode, Encode};
 use cms::cert::CertificateChoices;
 use cms::content_info::ContentInfo;
-use cms::signed_data::{SignedAttributes, SignedData};
+use cms::signed_data::{CertificateSet, SignedAttributes, SignedData, SignerIdentifier};
 use der::asn1::OctetStringRef;
 use rsa::pkcs8::DecodePublicKey;
 use rsa::traits::PublicKeyParts;
 use rsa::{Pkcs1v15Sign, RsaPublicKey};
 use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha384, Sha512};
+use x509_cert::ext::pkix::SubjectKeyIdentifier;
+use x509_cert::Certificate;
 
 const MESSAGE_DIGEST_OID: &str = "1.2.840.113549.1.9.4";
 const SHA1_OID: &str = "1.3.14.3.2.26";
@@ -152,6 +154,13 @@ pub enum SignatureStatus {
     /// `ModifiedAfterSigning` : refuse de prétendre à une intégrité qui n'a
     /// pas pu être établie sur la forme attendue.
     CoversPartialFile,
+    /// Aucun certificat embarqué dans le PKCS#7 ne correspond à
+    /// l'identifiant du signataire (`SignerInfo.sid` : issuer + numéro de
+    /// série, ou subjectKeyIdentifier) — AUDIT_2026-10-26.md #20. La
+    /// signature ne peut pas être vérifiée avec les données du fichier (le
+    /// certificat a pu être omis ou remplacé) ; aucun autre certificat
+    /// n'est essayé à sa place.
+    SignerCertificateNotFound,
 }
 
 impl Document {
@@ -389,14 +398,18 @@ fn verify_pkcs7_detached(
         return SignatureStatus::ContentModified;
     }
 
-    let Some(certs) = signed_data.certificates.as_ref() else {
-        return SignatureStatus::Malformed;
-    };
-    let Some(cert) = certs.0.iter().find_map(|c| match c {
-        CertificateChoices::Certificate(cert) => Some(cert),
-        _ => None,
-    }) else {
-        return SignatureStatus::Malformed;
+    // AUDIT_2026-10-26.md #20 : le certificat vérifié doit être celui que
+    // désigne `si.sid`, pas le premier de l'ensemble. Un CMS embarque
+    // souvent feuille + intermédiaires dans un ordre quelconque (le premier
+    // pouvait mener à un faux `InvalidSignature`), et le `CN` affiché doit
+    // être celui de la clé qui a réellement signé, pas d'un certificat
+    // leurre ajouté au CMS.
+    let Some(cert) = signed_data
+        .certificates
+        .as_ref()
+        .and_then(|certs| find_signer_certificate(&si.sid, certs))
+    else {
+        return SignatureStatus::SignerCertificateNotFound;
     };
     let signer = extract_common_name(&cert.tbs_certificate().subject().to_string());
 
@@ -428,6 +441,35 @@ fn verify_pkcs7_detached(
         SignatureStatus::Valid { signer }
     } else {
         SignatureStatus::InvalidSignature
+    }
+}
+
+/// Le certificat de `certs` que désigne `sid` (RFC 5652 §5.3) : même
+/// émetteur et même numéro de série, ou même extension subjectKeyIdentifier.
+/// Les noms sont comparés à l'identique (valeurs ASN.1 décodées), sans la
+/// normalisation de casse/espaces de RFC 5280 §7.1 : un signataire produit
+/// `sid` à partir de son propre certificat, les deux encodages coïncident.
+/// `None` si aucun ne correspond : jamais de repli sur un autre certificat.
+fn find_signer_certificate<'a>(
+    sid: &SignerIdentifier,
+    certs: &'a CertificateSet,
+) -> Option<&'a Certificate> {
+    certs.0.iter().find_map(|choice| match choice {
+        CertificateChoices::Certificate(cert) if certificate_matches_sid(cert, sid) => Some(cert),
+        _ => None,
+    })
+}
+
+fn certificate_matches_sid(cert: &Certificate, sid: &SignerIdentifier) -> bool {
+    let tbs = cert.tbs_certificate();
+    match sid {
+        SignerIdentifier::IssuerAndSerialNumber(isn) => {
+            tbs.issuer() == &isn.issuer && tbs.serial_number() == &isn.serial_number
+        }
+        SignerIdentifier::SubjectKeyIdentifier(ski) => matches!(
+            tbs.get_extension::<SubjectKeyIdentifier>(),
+            Ok(Some((_critical, cert_ski))) if cert_ski == *ski
+        ),
     }
 }
 
@@ -612,6 +654,239 @@ mod tests {
             SignatureStatus::Valid {
                 signer: Some("Test Signer".to_string())
             }
+        );
+    }
+
+    /// CMS du fixture décodé, et le champ de signature dont il provient.
+    fn fixture_signed_data() -> (
+        Document,
+        SignatureField,
+        ContentInfo,
+        SignedData,
+        Certificate,
+    ) {
+        let bytes = include_bytes!("../tests/fixtures/signed_document.pdf").to_vec();
+        let doc = Document::open(bytes).unwrap();
+        let field = doc.signature_fields().unwrap().into_iter().next().unwrap();
+        let total = der_object_len(&field.contents).unwrap();
+        let ci = ContentInfo::from_der(&field.contents[..total]).unwrap();
+        let sd = ci.content.decode_as::<SignedData>().unwrap();
+        let real = match sd.certificates.as_ref().unwrap().0.iter().next().unwrap() {
+            CertificateChoices::Certificate(cert) => cert.clone(),
+            other => panic!("unexpected certificate choice {other:?}"),
+        };
+        (doc, field, ci, sd, real)
+    }
+
+    /// Réencode `sd` (après modification) en `/Contents` DER.
+    fn contents_with(ci: &ContentInfo, sd: &SignedData) -> Vec<u8> {
+        let ci = ContentInfo {
+            content_type: ci.content_type,
+            content: der::Any::encode_from(sd).unwrap(),
+        };
+        ci.to_der().unwrap()
+    }
+
+    fn certificate_set(certs: Vec<Certificate>) -> CertificateSet {
+        CertificateSet(
+            der::asn1::SetOfVec::try_from(
+                certs
+                    .into_iter()
+                    .map(CertificateChoices::Certificate)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap(),
+        )
+    }
+
+    fn replace_all(haystack: &mut [u8], needle: &[u8], replacement: &[u8]) -> usize {
+        assert_eq!(needle.len(), replacement.len());
+        let mut count = 0;
+        let mut i = 0;
+        while i + needle.len() <= haystack.len() {
+            if &haystack[i..i + needle.len()] == needle {
+                haystack[i..i + needle.len()].copy_from_slice(replacement);
+                count += 1;
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+        count
+    }
+
+    /// Certificat leurre dérivé du vrai par retouches de même longueur (la
+    /// structure DER reste valide) : numéro de série décrémenté (il trie donc
+    /// *avant* le vrai dans le `SET OF` DER), `CN=Fake Signer` en émetteur et
+    /// sujet, et un octet du module RSA modifié (autre clé publique).
+    fn decoy_of(real: &Certificate) -> Certificate {
+        let mut der = real.to_der().unwrap();
+        let serial = real.tbs_certificate().serial_number().to_der().unwrap();
+        let mut decoy_serial = serial.clone();
+        let last = decoy_serial.last_mut().unwrap();
+        assert!(*last > 0, "fixture serial must not end with 0x00");
+        *last -= 1;
+        assert_eq!(replace_all(&mut der, &serial, &decoy_serial), 1);
+        assert_eq!(replace_all(&mut der, b"Test Signer", b"Fake Signer"), 2);
+
+        let spki = real
+            .tbs_certificate()
+            .subject_public_key_info()
+            .to_der()
+            .unwrap();
+        let modulus = RsaPublicKey::from_public_key_der(&spki)
+            .unwrap()
+            .n()
+            .to_bytes_be();
+        let window = &modulus[modulus.len() / 2..modulus.len() / 2 + 16];
+        let mut altered = window.to_vec();
+        altered[8] ^= 0x10;
+        assert_eq!(replace_all(&mut der, window, &altered), 1);
+
+        Certificate::from_der(&der).unwrap()
+    }
+
+    fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = content.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else {
+            let bytes = len.to_be_bytes();
+            let skip = bytes.iter().take_while(|&&b| b == 0).count();
+            out.push(0x80 | (bytes.len() - skip) as u8);
+            out.extend_from_slice(&bytes[skip..]);
+        }
+        out.extend_from_slice(content);
+        out
+    }
+
+    /// Le vrai certificat (même clé, même sujet), réassemblé en v3 avec une
+    /// extension subjectKeyIdentifier `ski` — sa propre signature d'émetteur
+    /// n'est plus valide, ce que ce module ne vérifie pas (voir la doc).
+    fn with_subject_key_identifier(real: &Certificate, ski: &[u8]) -> Certificate {
+        let tbs = real.tbs_certificate();
+        let mut extensions = tbs.extensions().cloned().unwrap_or_default();
+        extensions.push(x509_cert::ext::Extension {
+            extn_id: <SubjectKeyIdentifier as der::oid::AssociatedOid>::OID,
+            critical: false,
+            extn_value: der::asn1::OctetString::new(
+                SubjectKeyIdentifier(der::asn1::OctetString::new(ski).unwrap())
+                    .to_der()
+                    .unwrap(),
+            )
+            .unwrap(),
+        });
+        let mut tbs_body = vec![0xa0, 0x03, 0x02, 0x01, 0x02]; // [0] version v3
+        tbs_body.extend(tbs.serial_number().to_der().unwrap());
+        tbs_body.extend(tbs.signature().to_der().unwrap());
+        tbs_body.extend(tbs.issuer().to_der().unwrap());
+        tbs_body.extend(tbs.validity().to_der().unwrap());
+        tbs_body.extend(tbs.subject().to_der().unwrap());
+        tbs_body.extend(tbs.subject_public_key_info().to_der().unwrap());
+        tbs_body.extend(der_tlv(0xa3, &extensions.to_der().unwrap()));
+        let mut cert_body = der_tlv(0x30, &tbs_body);
+        cert_body.extend(real.signature_algorithm().to_der().unwrap());
+        cert_body.extend(real.signature().to_der().unwrap());
+        Certificate::from_der(&der_tlv(0x30, &cert_body)).unwrap()
+    }
+
+    /// AUDIT_2026-10-26.md #20 : un CMS dont le premier certificat n'est pas
+    /// celui du signataire. Avant le correctif, la vérification portait sur
+    /// ce leurre (autre clé : faux `InvalidSignature` ; et c'est son `CN`
+    /// qui aurait été affiché) ; elle doit porter sur le certificat que
+    /// désigne `SignerInfo.sid` (ici issuer + numéro de série).
+    #[test]
+    fn verify_uses_the_certificate_named_by_the_signer_identifier() {
+        let (doc, field, ci, mut sd, real) = fixture_signed_data();
+        let decoy = decoy_of(&real);
+        sd.certificates = Some(certificate_set(vec![real.clone(), decoy.clone()]));
+        let contents = contents_with(&ci, &sd);
+
+        // Le test n'a de sens que si le leurre est bien le premier certificat
+        // une fois le CMS réencodé (tri DER du `SET OF`).
+        let reparsed = ContentInfo::from_der(&contents)
+            .unwrap()
+            .content
+            .decode_as::<SignedData>()
+            .unwrap();
+        let first = reparsed.certificates.unwrap().0.iter().next().cloned();
+        assert_eq!(first, Some(CertificateChoices::Certificate(decoy)));
+
+        let field = SignatureField { contents, ..field };
+        assert_eq!(
+            field.verify(&doc),
+            SignatureStatus::Valid {
+                signer: Some("Test Signer".to_string())
+            }
+        );
+    }
+
+    /// AUDIT_2026-10-26.md #20 : même scénario quand `sid` est un
+    /// subjectKeyIdentifier (RFC 5652 §5.3) plutôt qu'issuer + série.
+    #[test]
+    fn verify_matches_the_signer_by_subject_key_identifier() {
+        let (doc, field, ci, mut sd, real) = fixture_signed_data();
+        let ski = [0x5a; 20];
+        let signer_cert = with_subject_key_identifier(&real, &ski);
+        sd.certificates = Some(certificate_set(vec![decoy_of(&real), signer_cert]));
+        let mut si = sd.signer_infos.0.iter().next().unwrap().clone();
+        si.sid = SignerIdentifier::SubjectKeyIdentifier(SubjectKeyIdentifier(
+            der::asn1::OctetString::new(ski.as_slice()).unwrap(),
+        ));
+        sd.signer_infos =
+            cms::signed_data::SignerInfos(der::asn1::SetOfVec::try_from(vec![si.clone()]).unwrap());
+        let field_ski = SignatureField {
+            contents: contents_with(&ci, &sd),
+            ..field.clone()
+        };
+        assert_eq!(
+            field_ski.verify(&doc),
+            SignatureStatus::Valid {
+                signer: Some("Test Signer".to_string())
+            }
+        );
+
+        // Un SKI qui ne désigne aucun certificat : échec explicite.
+        si.sid = SignerIdentifier::SubjectKeyIdentifier(SubjectKeyIdentifier(
+            der::asn1::OctetString::new([0xa5; 20].as_slice()).unwrap(),
+        ));
+        sd.signer_infos =
+            cms::signed_data::SignerInfos(der::asn1::SetOfVec::try_from(vec![si]).unwrap());
+        let field_unknown = SignatureField {
+            contents: contents_with(&ci, &sd),
+            ..field
+        };
+        assert_eq!(
+            field_unknown.verify(&doc),
+            SignatureStatus::SignerCertificateNotFound
+        );
+    }
+
+    /// AUDIT_2026-10-26.md #20 : si le certificat du signataire est absent
+    /// (seul un leurre est embarqué, ou aucun certificat), la vérification
+    /// échoue explicitement au lieu d'essayer un autre certificat.
+    #[test]
+    fn verify_reports_a_missing_signer_certificate() {
+        let (doc, field, ci, mut sd, real) = fixture_signed_data();
+        sd.certificates = Some(certificate_set(vec![decoy_of(&real)]));
+        let only_decoy = SignatureField {
+            contents: contents_with(&ci, &sd),
+            ..field.clone()
+        };
+        assert_eq!(
+            only_decoy.verify(&doc),
+            SignatureStatus::SignerCertificateNotFound
+        );
+
+        sd.certificates = None;
+        let no_certs = SignatureField {
+            contents: contents_with(&ci, &sd),
+            ..field
+        };
+        assert_eq!(
+            no_certs.verify(&doc),
+            SignatureStatus::SignerCertificateNotFound
         );
     }
 

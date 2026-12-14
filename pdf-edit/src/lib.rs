@@ -167,7 +167,11 @@ impl EditSession {
         password: &[u8],
     ) -> Result<Self, String> {
         let doc = Document::open_with_password(data, password).map_err(|e| e.to_string())?;
-        let next_num = doc.next_free_object_num();
+        // `None` : le document utilise déjà l'objet `u32::MAX`, aucun numéro
+        // n'est disponible au-dessus. `u32::MAX` est la valeur « épuisé » de
+        // `take_object_num` : la lecture reste possible, toute édition qui
+        // crée un objet échouera proprement (AUDIT_2026-10-26.md #36).
+        let next_num = doc.next_free_object_num().unwrap_or(u32::MAX);
         Ok(Self {
             doc,
             pending: std::collections::BTreeMap::new(),
@@ -198,10 +202,8 @@ impl EditSession {
         &self.doc
     }
 
-    fn alloc_num(&mut self) -> u32 {
-        let num = self.next_num;
-        self.next_num += 1;
-        num
+    fn alloc_num(&mut self) -> Result<u32, String> {
+        take_object_num(&mut self.next_num)
     }
 
     /// Valeur courante d'un objet : dans `pending` s'il a déjà été touché
@@ -448,13 +450,13 @@ impl EditSession {
             vec![x0, y1, x1, y1, x0, y0, x1, y0]
         };
 
-        let gs_num = self.alloc_num();
+        let gs_num = self.alloc_num()?;
         let mut gs_dict = Dictionary::new();
         gs_dict.insert("Type", Object::Name("ExtGState".to_string()));
         gs_dict.insert("ca", Object::Real(Self::HIGHLIGHT_FILL_ALPHA));
         self.pending.insert(gs_num, Object::Dictionary(gs_dict));
 
-        let ap_num = self.alloc_num();
+        let ap_num = self.alloc_num()?;
         let ap_content = format!(
             "/GS0 gs {:.3} {:.3} {:.3} rg 0 0 {width:.3} {height:.3} re f",
             color.0, color.1, color.2
@@ -483,7 +485,7 @@ impl EditSession {
         });
         self.pending.insert(ap_num, ap_stream);
 
-        let annot_num = self.alloc_num();
+        let annot_num = self.alloc_num()?;
         let mut annot_dict = Dictionary::new();
         annot_dict.insert("Type", Object::Name("Annot".to_string()));
         annot_dict.insert("Subtype", Object::Name("Highlight".to_string()));
@@ -570,7 +572,7 @@ impl EditSession {
         let height = (y1 - y0).max(1.0);
         let line_y = height * line_y_fraction;
 
-        let ap_num = self.alloc_num();
+        let ap_num = self.alloc_num()?;
         let ap_content = format!(
             "{:.3} {:.3} {:.3} RG 1 w 0 {line_y:.3} m {width:.3} {line_y:.3} l S",
             color.0, color.1, color.2
@@ -594,7 +596,7 @@ impl EditSession {
         });
         self.pending.insert(ap_num, ap_stream);
 
-        let annot_num = self.alloc_num();
+        let annot_num = self.alloc_num()?;
         let mut annot_dict = Dictionary::new();
         annot_dict.insert("Type", Object::Name("Annot".to_string()));
         annot_dict.insert("Subtype", Object::Name(subtype.to_string()));
@@ -712,7 +714,7 @@ impl EditSession {
             }
         };
 
-        let gs_num = self.alloc_num();
+        let gs_num = self.alloc_num()?;
         self.pending.insert(gs_num, Object::Dictionary(gs_dict));
 
         let mut ap_resources = Dictionary::new();
@@ -720,7 +722,7 @@ impl EditSession {
         ext_gstate_dict.insert("GS0", Object::Reference(ObjRef::new(gs_num, 0)));
         ap_resources.insert("ExtGState", Object::Dictionary(ext_gstate_dict));
 
-        let ap_num = self.alloc_num();
+        let ap_num = self.alloc_num()?;
         let mut ap_dict = Dictionary::new();
         ap_dict.insert("Type", Object::Name("XObject".to_string()));
         ap_dict.insert("Subtype", Object::Name("Form".to_string()));
@@ -809,8 +811,8 @@ impl EditSession {
     /// comme n'importe quel PDF référençant une police standard non
     /// intégrée) et le nom de ressource `/Helv` qui lui correspond dans les
     /// flux d'apparence générés par cette session.
-    fn alloc_helvetica_font(&mut self) -> ObjRef {
-        let num = self.alloc_num();
+    fn alloc_helvetica_font(&mut self) -> Result<ObjRef, String> {
+        let num = self.alloc_num()?;
         let mut dict = Dictionary::new();
         dict.insert("Type", Object::Name("Font".to_string()));
         dict.insert("Subtype", Object::Name("Type1".to_string()));
@@ -818,7 +820,7 @@ impl EditSession {
         dict.insert("Encoding", Object::Name("WinAnsiEncoding".to_string()));
         let r = ObjRef::new(num, 0);
         self.pending.insert(num, Object::Dictionary(dict));
-        r
+        Ok(r)
     }
 
     /// Construit le flux de contenu d'une apparence texte : un fond plein
@@ -916,7 +918,7 @@ impl EditSession {
         let width = (x1 - x0).max(1.0);
         let height = (y1 - y0).max(1.0);
 
-        let font_ref = self.alloc_helvetica_font();
+        let font_ref = self.alloc_helvetica_font()?;
         let mut font_res = Dictionary::new();
         font_res.insert("Helv", Object::Reference(font_ref));
         let mut resources = Dictionary::new();
@@ -926,7 +928,7 @@ impl EditSession {
             width, height, text, font_size, text_color, background,
         );
 
-        let ap_num = self.alloc_num();
+        let ap_num = self.alloc_num()?;
         let mut ap_dict = Dictionary::new();
         ap_dict.insert("Type", Object::Name("XObject".to_string()));
         ap_dict.insert("Subtype", Object::Name("Form".to_string()));
@@ -946,7 +948,7 @@ impl EditSession {
         });
         self.pending.insert(ap_num, ap_stream);
 
-        let annot_num = self.alloc_num();
+        let annot_num = self.alloc_num()?;
         let mut annot_dict = Dictionary::new();
         annot_dict.insert("Type", Object::Name("Annot".to_string()));
         annot_dict.insert("Subtype", Object::Name("FreeText".to_string()));
@@ -1080,7 +1082,7 @@ impl EditSession {
                 )
                 .as_bytes(),
             );
-            let content_num = self.alloc_num();
+            let content_num = self.alloc_num()?;
             self.pending.insert(
                 content_num,
                 Object::Stream(Stream {
@@ -1446,8 +1448,8 @@ impl EditSession {
         let height = (rect[3] - rect[1]).abs().max(1.0);
         let font_size = (height * 0.7).clamp(6.0, 18.0);
 
-        let font_ref = self.alloc_helvetica_font();
-        let ap_num = self.alloc_num();
+        let font_ref = self.alloc_helvetica_font()?;
+        let ap_num = self.alloc_num()?;
         let baseline_y = (height - font_size).max(1.0) / 2.0 + font_size * 0.2;
         let ap_content = format!(
             "/Tx BMC\nq\nBT\n/Helv {font_size:.2} Tf\n0 0 0 rg\n2 {baseline_y:.2} Td\n({}) Tj\nET\nQ\nEMC",
@@ -1941,7 +1943,7 @@ impl EditSession {
         }
 
         let pages = self.doc.pages().map_err(|e| e.to_string())?;
-        let pages_node_num = self.alloc_num();
+        let pages_node_num = self.alloc_num()?;
         let pages_node_ref = ObjRef::new(pages_node_num, 0);
 
         let mut order = Vec::with_capacity(pages.len());
@@ -2057,7 +2059,7 @@ impl EditSession {
         let mut modified = self.ensure_flat_page_tree()?;
         let pages_node_ref = self.page_tree.as_ref().unwrap().pages_node_ref;
 
-        let content_num = self.alloc_num();
+        let content_num = self.alloc_num()?;
         self.pending.insert(
             content_num,
             Object::Stream(Stream {
@@ -2066,7 +2068,7 @@ impl EditSession {
             }),
         );
 
-        let page_num = self.alloc_num();
+        let page_num = self.alloc_num()?;
         let page_ref = ObjRef::new(page_num, 0);
         let mut page_dict = Dictionary::new();
         page_dict.insert("Type", Object::Name("Page".to_string()));
@@ -2112,7 +2114,7 @@ impl EditSession {
         let mut modified = self.ensure_flat_page_tree()?;
         let pages_node_ref = self.page_tree.as_ref().unwrap().pages_node_ref;
 
-        let image_num = self.alloc_num();
+        let image_num = self.alloc_num()?;
         let mut image_dict = Dictionary::new();
         image_dict.insert("Type", Object::Name("XObject".to_string()));
         image_dict.insert("Subtype", Object::Name("Image".to_string()));
@@ -2129,7 +2131,7 @@ impl EditSession {
             }),
         );
 
-        let content_num = self.alloc_num();
+        let content_num = self.alloc_num()?;
         let content = format!("q {width} 0 0 {height} 0 0 cm /Im0 Do Q");
         self.pending.insert(
             content_num,
@@ -2144,7 +2146,7 @@ impl EditSession {
         let mut resources = Dictionary::new();
         resources.insert("XObject", Object::Dictionary(xobject_res));
 
-        let page_num = self.alloc_num();
+        let page_num = self.alloc_num()?;
         let page_ref = ObjRef::new(page_num, 0);
         let mut page_dict = Dictionary::new();
         page_dict.insert("Type", Object::Name("Page".to_string()));
@@ -2303,11 +2305,14 @@ impl EditSession {
             "source page has no indirect object reference (inline in /Kids, not supported)"
                 .to_string()
         })?;
-        let new_num = *copy_map.entry(src_ref.num).or_insert_with(|| {
-            let n = self.next_num;
-            self.next_num += 1;
-            n
-        });
+        let new_num = match copy_map.get(&src_ref.num) {
+            Some(&num) => num,
+            None => {
+                let num = take_object_num(&mut self.next_num)?;
+                copy_map.insert(src_ref.num, num);
+                num
+            }
+        };
 
         let raw_page = source.resolve(src_ref).map_err(|e| e.to_string())?;
         let raw_page_dict = raw_page
@@ -2573,6 +2578,22 @@ fn is_page_tree_node(obj: &Object, type_name: &str) -> bool {
         == Some(type_name)
 }
 
+/// Prend le prochain numéro d'objet du compteur `next_num` et l'avance —
+/// AUDIT_2026-10-26.md #36 : un `+= 1` non vérifié paniquait en debug (et
+/// revenait à 0 en release, l'entrée libre de tête de la xref) quand le
+/// compteur partait de `u32::MAX` ou l'atteignait. `u32::MAX` n'est donc
+/// jamais attribué : c'est la valeur « plus aucun numéro », qui fait échouer
+/// l'opération d'édition au lieu de réutiliser un numéro existant. Tous les
+/// numéros attribués restent ainsi strictement croissants et supérieurs à
+/// ceux du document d'origine.
+fn take_object_num(next_num: &mut u32) -> Result<u32, String> {
+    let num = *next_num;
+    *next_num = num
+        .checked_add(1)
+        .ok_or_else(|| "no free object number left in this document".to_string())?;
+    Ok(num)
+}
+
 /// Copie `obj` sans suivre ses références : chacune est renumérotée (ou
 /// retrouvée dans `copy_map`) et, si elle est nouvelle, ajoutée à `queue`
 /// pour que `copy_object_recursive` la copie à son tour.
@@ -2588,8 +2609,7 @@ fn copy_object_shallow(
             if let Some(&new_num) = copy_map.get(&r.num) {
                 return Ok(Object::Reference(ObjRef::new(new_num, 0)));
             }
-            let new_num = *next_num;
-            *next_num += 1;
+            let new_num = take_object_num(next_num)?;
             copy_map.insert(r.num, new_num);
             queue.push((*r, new_num));
             Ok(Object::Reference(ObjRef::new(new_num, 0)))
@@ -2740,8 +2760,7 @@ fn rebuild_document(
     let mut next_num: u32 = 1;
     let mut copy_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
 
-    let pages_node_num = next_num;
-    next_num += 1;
+    let pages_node_num = take_object_num(&mut next_num)?;
     let pages_node_ref = ObjRef::new(pages_node_num, 0);
 
     let source_pages = source.pages().map_err(|e| e.to_string())?;
@@ -2795,11 +2814,14 @@ fn rebuild_document(
         let src_ref = src_page
             .object_ref
             .ok_or_else(|| "source page has no indirect object reference".to_string())?;
-        let new_num = *copy_map.entry(src_ref.num).or_insert_with(|| {
-            let n = next_num;
-            next_num += 1;
-            n
-        });
+        let new_num = match copy_map.get(&src_ref.num) {
+            Some(&num) => num,
+            None => {
+                let num = take_object_num(&mut next_num)?;
+                copy_map.insert(src_ref.num, num);
+                num
+            }
+        };
 
         let raw = source.resolve(src_ref).map_err(|e| e.to_string())?;
         let raw_dict = raw
@@ -2922,7 +2944,7 @@ fn rebuild_document(
         }
     }
 
-    let root_num = next_num;
+    let root_num = take_object_num(&mut next_num)?;
     pending.insert(root_num, Object::Dictionary(root_dict));
 
     let objects: Vec<(ObjRef, Object)> = pending
@@ -3075,6 +3097,64 @@ mod tests {
         ));
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    /// PDF d'une page dont la xref déclare en plus l'objet `high` (un
+    /// doublon du dictionnaire de page, peu importe son contenu).
+    fn pdf_declaring_object(high: u32) -> Vec<u8> {
+        let mut bytes = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for body in [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n",
+        ] {
+            offsets.push(bytes.len());
+            bytes.extend_from_slice(body.as_bytes());
+        }
+        let xref_offset = bytes.len();
+        let mut xref = String::from("xref\n0 4\n0000000000 65535 f \n");
+        for off in &offsets {
+            xref.push_str(&format!("{off:010} 00000 n \n"));
+        }
+        xref.push_str(&format!(
+            "{high} 1\n{:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n",
+            offsets[2]
+        ));
+        bytes.extend_from_slice(xref.as_bytes());
+        bytes
+    }
+
+    /// AUDIT_2026-10-26.md #36 (suite côté `pdf-edit`) : le compteur
+    /// `next_num` était incrémenté par un `+= 1` non vérifié. Un PDF qui
+    /// déclare l'objet `u32::MAX - 1` donnait `next_num = u32::MAX`, et la
+    /// première allocation paniquait (debug) ou revenait à l'objet 0
+    /// (release). Avec l'objet `u32::MAX`, c'est `pdf-core` qui débordait.
+    /// L'édition doit échouer proprement, sans panic ni numéro réutilisé, et
+    /// la session doit rester utilisable en lecture.
+    #[test]
+    fn edits_fail_cleanly_when_no_object_number_is_left() {
+        for high in [u32::MAX - 1, u32::MAX] {
+            let mut session = EditSession::from_bytes(pdf_declaring_object(high), b"").unwrap();
+            assert_eq!(session.document().page_count().unwrap(), 1);
+            let err = session
+                .insert_blank_page(0, [0.0, 0.0, 612.0, 792.0])
+                .unwrap_err();
+            assert!(err.contains("no free object number"), "{err}");
+            assert!(!session.is_dirty());
+        }
+    }
+
+    /// `take_object_num` ne rend jamais `u32::MAX` et ne revient jamais en
+    /// arrière : il s'arrête sur une erreur.
+    #[test]
+    fn take_object_num_stops_before_u32_max() {
+        let mut next = u32::MAX - 2;
+        assert_eq!(take_object_num(&mut next), Ok(u32::MAX - 2));
+        assert_eq!(take_object_num(&mut next), Ok(u32::MAX - 1));
+        assert!(take_object_num(&mut next).is_err());
+        assert!(take_object_num(&mut next).is_err());
+        assert_eq!(next, u32::MAX);
     }
 
     /// Bout en bout : ajouter un surlignage, sauvegarder incrémentalement,

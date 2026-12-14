@@ -567,6 +567,11 @@ fn run_verify_signatures(path: &str) -> pdf_core::Result<()> {
                      (forged or unsupported)"
                 );
             }
+            pdf_core::SignatureStatus::SignerCertificateNotFound => {
+                println!(
+                    "  Status: UNVERIFIABLE — no embedded certificate matches the signer identifier"
+                );
+            }
         }
     }
     Ok(())
